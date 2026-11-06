@@ -1,0 +1,112 @@
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(83): warning #997-D: function "nvinfer1::IPluginV2::getOutputDimensions(int32_t, const nvinfer1::Dims *, int32_t) noexcept" is hidden by "ss_deform::DeformPlugin::getOutputDimensions" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(98): warning #997-D: function "nvinfer1::IPluginV2::getWorkspaceSize(int32_t) const noexcept" is hidden by "ss_deform::DeformPlugin::getWorkspaceSize" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(99): warning #997-D: function "nvinfer1::IPluginV2::enqueue(int32_t, const void *const *, void *const *, void *, cudaStream_t) noexcept" is hidden by "ss_deform::DeformPlugin::enqueue" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(97): warning #997-D: function "nvinfer1::IPluginV2Ext::configurePlugin(const nvinfer1::Dims *, int32_t, const nvinfer1::Dims *, int32_t, const nvinfer1::DataType *, const nvinfer1::DataType *, const __nv_bool *, const __nv_bool *, nvinfer1::PluginFormat, int32_t) noexcept" is hidden by "ss_deform::DeformPlugin::configurePlugin" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(83): warning #997-D: function "nvinfer1::IPluginV2::getOutputDimensions(int32_t, const nvinfer1::Dims *, int32_t) noexcept" is hidden by "ss_deform::DeformPlugin::getOutputDimensions" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(98): warning #997-D: function "nvinfer1::IPluginV2::getWorkspaceSize(int32_t) const noexcept" is hidden by "ss_deform::DeformPlugin::getWorkspaceSize" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(99): warning #997-D: function "nvinfer1::IPluginV2::enqueue(int32_t, const void *const *, void *const *, void *, cudaStream_t) noexcept" is hidden by "ss_deform::DeformPlugin::enqueue" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu(97): warning #997-D: function "nvinfer1::IPluginV2Ext::configurePlugin(const nvinfer1::Dims *, int32_t, const nvinfer1::Dims *, int32_t, const nvinfer1::DataType *, const nvinfer1::DataType *, const bool *, const bool *, nvinfer1::PluginFormat, int32_t) noexcept" is hidden by "ss_deform::DeformPlugin::configurePlugin" -- virtual function override intended?
+
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:889:102: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+  889 |     virtual IPluginV2* createPlugin(AsciiChar const* name, PluginFieldCollection const* fc) noexcept = 0;
+      |                                                                                                      ^
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:906:119: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+  906 |     virtual IPluginV2* deserializePlugin(AsciiChar const* name, void const* serialData, size_t serialLength) noexcept
+      |                                                                                                                       ^
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:970:31: warning: ‘IPluginCreator’ is deprecated [-Wdeprecated-declarations]
+  970 | using IPluginCreator = v_1_0::IPluginCreator;
+      |                               ^~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:833:22: note: declared here
+  833 | class TRT_DEPRECATED IPluginCreator : public IPluginCreatorInterface
+      |                      ^~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:970:45: warning: ‘IPluginCreator’ is deprecated [-Wdeprecated-declarations]
+  970 | using IPluginCreator = v_1_0::IPluginCreator;
+      |                                             ^
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:833:22: note: declared here
+  833 | class TRT_DEPRECATED IPluginCreator : public IPluginCreatorInterface
+      |                      ^~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferImpl.h:663:51: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+  663 |     virtual IPluginV2& getPlugin() noexcept = 0;
+      |                                                   ^
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferImpl.h:1038:111: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+ 1038 |     virtual IPluginV2Layer* addPluginV2(ITensor* const* inputs, int32_t nbInputs, IPluginV2& plugin) noexcept = 0;
+      |                                                                                                               ^
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h: In member function ‘virtual void* nvinfer1::v_1_0::IGpuAllocator::allocateAsync(uint64_t, uint64_t, nvinfer1::AllocatorFlags, cudaStream_t)’:
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:1733:22: warning: ‘virtual void* nvinfer1::v_1_0::IGpuAllocator::allocate(uint64_t, uint64_t, nvinfer1::AllocatorFlags)’ is deprecated [-Wdeprecated-declarations]
+ 1733 |         return allocate(size, alignment, flags);
+      |         ~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:1634:38: note: declared here
+ 1634 |     TRT_DEPRECATED virtual void* allocate(
+      |                                      ^~~~~   
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h: In member function ‘virtual bool nvinfer1::v_1_0::IGpuAllocator::deallocateAsync(void*, cudaStream_t)’:
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:1765:24: warning: ‘virtual bool nvinfer1::v_1_0::IGpuAllocator::deallocate(void*)’ is deprecated [-Wdeprecated-declarations]
+ 1765 |         return deallocate(memory);
+      |         ~~~~~~~~~~~~~~~^~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:1700:29: note: declared here
+ 1700 |     TRT_DEPRECATED virtual bool deallocate(void* const memory) noexcept = 0;
+      |                             ^~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h: In member function ‘virtual void* nvinfer1::v_1_0::IOutputAllocator::reallocateOutputAsync(const char*, void*, uint64_t, uint64_t, cudaStream_t)’:
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:3945:30: warning: ‘virtual void* nvinfer1::v_1_0::IOutputAllocator::reallocateOutput(const char*, void*, uint64_t, uint64_t)’ is deprecated [-Wdeprecated-declarations]
+ 3945 |         return reallocateOutput(tensorName, currentMemory, size, alignment);
+      |         ~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:3914:30: note: declared here
+ 3914 |     TRT_DEPRECATED virtual void* reallocateOutput(
+      |                              ^~~~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu: At global scope:
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu:75:53: warning: ‘IPluginV2DynamicExt’ is deprecated [-Wdeprecated-declarations]
+   75 |   IPluginV2DynamicExt* clone() const noexcept override {
+      |                                                     ^~~~    
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:406:22: note: declared here
+  406 | class TRT_DEPRECATED IPluginV2DynamicExt : public nvinfer1::IPluginV2Ext
+      |                      ^~~~~~~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu:75:53: warning: ‘IPluginV2DynamicExt’ is deprecated [-Wdeprecated-declarations]
+   75 |   IPluginV2DynamicExt* clone() const noexcept override {
+      |                                                     ^~~~    
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:406:22: note: declared here
+  406 | class TRT_DEPRECATED IPluginV2DynamicExt : public nvinfer1::IPluginV2Ext
+      |                      ^~~~~~~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu:136:107: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+  136 |   IPluginV2* createPlugin(char const*, PluginFieldCollection const*) noexcept override { return make(); }
+      |                                                                                                           ^       
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu:137:100: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+  137 |   IPluginV2* deserializePlugin(char const*, void const*, size_t length) noexcept override { return length==0 ? make() : nullptr; }
+      |                                                                                                    ^~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu:143:38: warning: ‘IPluginV2’ is deprecated [-Wdeprecated-declarations]
+  143 |   IPluginV2* make() noexcept {
+      |                                      ^       
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimePlugin.h:132:22: note: declared here
+  132 | class TRT_DEPRECATED IPluginV2
+      |                      ^~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h: In instantiation of ‘nvinfer1::PluginRegistrar<T>::PluginRegistrar() [with T = ss_deform::DeformCreator]’:
+/home/ubuntu/supership_experiments_20261105/experiments/staged/ss_deform_plugin.cu:149:80:   required from here
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntime.h:5121:37: warning: ‘virtual bool nvinfer1::IPluginRegistry::registerCreator(nvinfer1::IPluginCreator&, const AsciiChar*)’ is deprecated [-Wdeprecated-declarations]
+ 5121 |         getPluginRegistry()->registerCreator(instance, "");
+      |         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~~
+/home/ubuntu/supership_experiments_20261105/candidates/best_batch8_writeback_20261105/runtime/tensorrt/include/NvInferRuntimeCommon.h:77:29: note: declared here
+   77 |     TRT_DEPRECATED virtual bool registerCreator(
+      |                             ^~~~~~~~~~~~~~~

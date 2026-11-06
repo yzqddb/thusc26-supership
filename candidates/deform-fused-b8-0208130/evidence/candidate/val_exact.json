@@ -1,0 +1,11 @@
+{
+  "images_in_metadata": 1030,
+  "images_with_detections": 1030,
+  "detections": 197232,
+  "AP50": 0.9159141910859779,
+  "AP50_per_class": {
+    "aircraft_carrier": 0.9681473908470252,
+    "warship": 0.9553167778292608,
+    "other_ship": 0.8242784045816474
+  }
+}

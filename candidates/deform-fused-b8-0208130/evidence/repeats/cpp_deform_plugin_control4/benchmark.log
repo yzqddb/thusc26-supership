@@ -1,0 +1,7 @@
+wrote 41826 detections for 200 images in 0.173s
+run 1/3: 0.220393 s, 41826 detections, output/reference_submission.run1.json
+wrote 41826 detections for 200 images in 0.175s
+run 2/3: 0.224078 s, 41826 detections, output/reference_submission.run2.json
+wrote 41826 detections for 200 images in 0.184s
+run 3/3: 0.233383 s, 41826 detections, output/reference_submission.run3.json
+{"runs_seconds":[0.220393012,0.224078386,0.233382629],"median_seconds":0.224078386}

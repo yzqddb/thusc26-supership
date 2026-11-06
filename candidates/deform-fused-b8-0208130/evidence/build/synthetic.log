@@ -1,0 +1,2 @@
+PASS: 137 mixed-format images, partial final batch and valid output; differences allowed
+PASS: later missing image, duplicate ID and output failure terminate cleanly

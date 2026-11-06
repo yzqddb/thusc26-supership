@@ -1,0 +1,585 @@
+{
+  "status": "PASS",
+  "tests": [
+    {
+      "shape": [
+        2,
+        3,
+        19
+      ],
+      "spatial": [
+        [
+          9,
+          11
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float32",
+      "max_abs_error": 3.8743019104003906e-07
+    },
+    {
+      "shape": [
+        2,
+        3,
+        19
+      ],
+      "spatial": [
+        [
+          9,
+          11
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float16",
+      "max_abs_error": 4.76837158203125e-07
+    },
+    {
+      "shape": [
+        2,
+        3,
+        19
+      ],
+      "spatial": [
+        [
+          9,
+          11
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float32",
+      "max_abs_error": 0.0
+    },
+    {
+      "shape": [
+        2,
+        3,
+        19
+      ],
+      "spatial": [
+        [
+          9,
+          11
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          3,
+          3
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float16",
+      "max_abs_error": 0.0
+    },
+    {
+      "shape": [
+        1,
+        2,
+        9
+      ],
+      "spatial": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4,
+          2
+        ]
+      ],
+      "points": [
+        1,
+        2,
+        4
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float32",
+      "max_abs_error": 2.384185791015625e-07
+    },
+    {
+      "shape": [
+        1,
+        2,
+        9
+      ],
+      "spatial": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4,
+          2
+        ]
+      ],
+      "points": [
+        1,
+        2,
+        4
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float16",
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    {
+      "shape": [
+        1,
+        2,
+        9
+      ],
+      "spatial": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4,
+          2
+        ]
+      ],
+      "points": [
+        1,
+        2,
+        4
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float32",
+      "max_abs_error": 0.0
+    },
+    {
+      "shape": [
+        1,
+        2,
+        9
+      ],
+      "spatial": [
+        [
+          1,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4,
+          2
+        ]
+      ],
+      "points": [
+        1,
+        2,
+        4
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float16",
+      "max_abs_error": 0.0
+    },
+    {
+      "shape": [
+        8,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          60
+        ],
+        [
+          40,
+          30
+        ],
+        [
+          20,
+          15
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float32",
+      "max_abs_error": 1.430511474609375e-06
+    },
+    {
+      "shape": [
+        8,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          60
+        ],
+        [
+          40,
+          30
+        ],
+        [
+          20,
+          15
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float16",
+      "max_abs_error": 1.9073486328125e-06
+    },
+    {
+      "shape": [
+        8,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          60
+        ],
+        [
+          40,
+          30
+        ],
+        [
+          20,
+          15
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float32",
+      "max_abs_error": 0.001953125
+    },
+    {
+      "shape": [
+        8,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          60
+        ],
+        [
+          40,
+          30
+        ],
+        [
+          20,
+          15
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float16",
+      "max_abs_error": 0.001953125
+    },
+    {
+      "shape": [
+        64,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float32",
+      "max_abs_error": 1.9073486328125e-06
+    },
+    {
+      "shape": [
+        64,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float16",
+      "max_abs_error": 1.9073486328125e-06
+    },
+    {
+      "shape": [
+        64,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float32",
+      "max_abs_error": 0.00390625
+    },
+    {
+      "shape": [
+        64,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float16",
+      "max_abs_error": 0.001953125
+    },
+    {
+      "shape": [
+        128,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float32",
+      "max_abs_error": 1.9073486328125e-06
+    },
+    {
+      "shape": [
+        128,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float32",
+      "grid_type": "torch.float16",
+      "max_abs_error": 1.9073486328125e-06
+    },
+    {
+      "shape": [
+        128,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float32",
+      "max_abs_error": 0.00390625
+    },
+    {
+      "shape": [
+        128,
+        32,
+        300
+      ],
+      "spatial": [
+        [
+          80,
+          80
+        ],
+        [
+          40,
+          40
+        ],
+        [
+          20,
+          20
+        ]
+      ],
+      "points": [
+        3,
+        6,
+        3
+      ],
+      "value_type": "torch.float16",
+      "grid_type": "torch.float16",
+      "max_abs_error": 0.00390625
+    }
+  ]
+}

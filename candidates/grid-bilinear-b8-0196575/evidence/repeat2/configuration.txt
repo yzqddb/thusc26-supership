@@ -1,0 +1,16 @@
+2026-11-05T20:22:50+08:00
+candidate=/home/ubuntu/supership_experiments_20261105/candidates/cpp_grid_plugin_batch8_v1
+model_input_size=640 batch=8 decode_workers=8
+TensorRT=lean CUDA_graphs=enabled resize=CUDA_with_CPU_fallback
+adaptive_jpeg=0 score_threshold=0 per_class_limit=100
+benchmark_python=/home/ubuntu/ssenv/bin/python
+ad45bcb66a628e23a6ac933d8d1e47a76bd6dd6870d6a32b4daf4de8181bf0fa  run.sh
+a91ef96837911d09e907790e32edd7dc0f57e05f6126d4b22b16b8176c9bc7f4  runtime/supership_worker
+3f050b563a13407595c8842d9d6cd62ffc74748707391db034cd7c3712447c06  runtime/model_lean.engine
+42a04535d33de94acc58ae3c66a9a2d161e975ee17adae6cae533770d1929c3e  weights/baseline.pth
+8774224f5b11a73b15d074a3fcce7327322c5c4cfdfd924d6a826779eec968fe  runtime/lib/libcudart.so.12
+205152131b5652ea8aa0eed358ba2eec47dbfec1367dcb32a07f4cd5bf84767e  runtime/lib/libnvinfer_lean.so.10
+cf155b273c5c9d74e6b9db2c99466140f027ca821733ad27cb893dcd11f25ecd  runtime/lib/libnvinfer_vc_plugin.so.10
+2fb167641d95f9701f9e5aea01f0caec9a539d257212116aef650c2d7fd6e041  runtime/lib/libstdc++.so.6
+0dd5b2aca8ce8f520eeb62edc4e0e48a4428ec580a1dcc22b47ec2fb1e574e5c  runtime/lib/libturbojpeg.so.0
+NVIDIA GeForce RTX 4090, 525.105.17, 24564 MiB

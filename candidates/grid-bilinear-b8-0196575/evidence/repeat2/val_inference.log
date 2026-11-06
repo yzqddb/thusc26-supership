@@ -1,0 +1,3 @@
+wrote 197300 detections for 1030 images in 1.015s
+run 1/1: 1.115293 s, 197300 detections, /home/ubuntu/supership_experiments_20261105/experiments/cpp_grid_plugin_repeat2/val_submission.json
+{"runs_seconds":[1.115292799],"median_seconds":1.115292799}

@@ -1,5 +1,17 @@
 # SuperShip: GPU End-to-End Inference Optimization
 
+## SuperShip 历史实验版本
+
+- [grid-bilinear-b8-0196575](candidates/grid-bilinear-b8-0196575/)：通用双线性采样插件版本；200 张参考图三次耗时为 0.226059229、0.196575434、0.238011252 秒，中位数 0.226059229 秒。
+- [deform-fused-b8-0208130](candidates/deform-fused-b8-0208130/)：融合采样与加权版本；200 张参考图三次耗时为 0.210143272、0.208130459、0.204985960 秒，中位数 0.208130459 秒。
+
+**0.196575 秒只是其中一次运行**：它所在三轮的中位数是 **0.226059 秒**。即使不考虑上述风险，官方三轮计时也不能只取最快的一次。**0.208130 秒则是一组三轮的中位数。**
+
+这两次历史实验有以下待核对事项：
+
+1. 两个 worker 均在任务完成、结果写盘关闭、线程及 GPU 工作同步后调用 `std::_Exit(0)`，跳过部分正常退出的清理。官方规则要求正常退出，但目前没有取得组委会关于这一调用的明确解释，不能断言已确认合规或违规。
+2. 当时的外层测试脚本在运行官方 benchmark 前读取参考集元数据以统计输入数量，可能预热操作系统缓存。worker 在收到请求后读取数据；这两组计时应在不预读元数据的条件下重新验证，不能直接假设相同测试条件。
+
 > **Current validated candidate:** [candidates/validated-int8-640](candidates/validated-int8-640/). This is the single candidate selected from the private local experiments. The existing files at repository root describe an earlier implementation. For the candidate's environment, reproduction commands, checksums, and measured results, see [handoff](candidates/validated-int8-640/HANDOFF.md) and [reproduction guide](candidates/validated-int8-640/README_REPRODUCE.md). The official task page currently specifies one RTX 4090; the legacy baseline documentation below may contain outdated details.
 
 This repository is the public code package for the SuperShip competition task. It contains the fixed RT-DETRv4 source, the official baseline inference weight, and the reference timing/scoring tools. The public dataset is distributed separately through Tsinghua Cloud.

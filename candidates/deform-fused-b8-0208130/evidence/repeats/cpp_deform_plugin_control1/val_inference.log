@@ -1,0 +1,3 @@
+wrote 197284 detections for 1030 images in 1.044s
+run 1/1: 1.143070 s, 197284 detections, /home/ubuntu/supership_experiments_20261105/experiments/cpp_deform_plugin_control1/val_submission.json
+{"runs_seconds":[1.143069775],"median_seconds":1.143069775}

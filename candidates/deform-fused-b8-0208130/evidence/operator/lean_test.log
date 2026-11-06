@@ -1,0 +1,1 @@
+PASS: lean runtime, fused plugin and CUDA graph produce correct synthetic output
