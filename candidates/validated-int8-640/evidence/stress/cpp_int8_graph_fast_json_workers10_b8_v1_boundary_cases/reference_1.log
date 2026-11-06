@@ -1,0 +1,3 @@
+wrote 236 detections for 1 images in 0.007s
+run 1/1: 0.085435 s, 236 detections, /data/supership_experiments_20261106/experiments/cpp_int8_graph_fast_json_workers10_b8_v1_boundary_cases/reference_1.json
+{"runs_seconds":[0.085434558],"median_seconds":0.085434558}

@@ -1,0 +1,1 @@
+PASS: CUDA memcheck reports zero errors and identical synthetic output.

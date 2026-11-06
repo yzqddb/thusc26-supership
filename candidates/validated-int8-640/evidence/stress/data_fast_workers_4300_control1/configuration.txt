@@ -1,0 +1,7 @@
+2026-11-06T13:35:43+08:00
+decode_workers=9
+Repeated public validation inputs; not a hidden-set accuracy or performance measurement.
+The worker reads request metadata and images only after READY.
+ad45bcb66a628e23a6ac933d8d1e47a76bd6dd6870d6a32b4daf4de8181bf0fa  run.sh
+809cda6fa51fab08a7770be93781d34ccf050f4ee7db6b621e8c8fccb2a352cf  runtime/model_lean.engine
+26b69570da6c23905ced3bc0b4ca75aa8ab8ccac2840fba7ef6b83e9593153ea  runtime/supership_worker

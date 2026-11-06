@@ -1,0 +1,4 @@
+This rejected experiment intermediate graph was moved to the verified local copy:
+/Users/xoedlxh/Documents/Codex/2026-11-05/supership-supership-supership-hpl-supermsa-superjuno/work/offloaded_graphs/calibration_train_256_finite/augmented_model.onnx
+SHA-256: 35fff1f09e63d3308391dfc6b9f8bc0266b8a9cb09ff07ed9d75902635480f2b
+See local offloaded_graphs/RESTORE.md for restoration commands.

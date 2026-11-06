@@ -1,0 +1,25 @@
+calibration split=train, samples=256, batch=16, seed=20261105
+[0;93m2026-11-05 14:34:04.825168335 [W:onnxruntime:, transformer_memcpy.cc:83 ApplyImpl] 7 Memcpy nodes are added to the graph main_graph for CUDAExecutionProvider. It might have negative impact on performance (including unable to run CUDA graph). Set session_options.log_severity_level=1 to see the detail logs before this message.[m
+calibration providers: ['CUDAExecutionProvider', 'CPUExecutionProvider']
+calibrated training images 16/256
+calibrated training images 32/256
+calibrated training images 48/256
+calibrated training images 64/256
+calibrated training images 80/256
+calibrated training images 96/256
+calibrated training images 112/256
+calibrated training images 128/256
+calibrated training images 144/256
+calibrated training images 160/256
+calibrated training images 176/256
+calibrated training images 192/256
+calibrated training images 208/256
+calibrated training images 224/256
+calibrated training images 240/256
+calibrated training images 256/256
+ranges excluded as non-finite or zero: 3
+  excluded: /model/decoder/decoder/Constant_13_output_0
+  excluded: /model/decoder/Expand_output_0
+  excluded: /model/decoder/Tile_output_0
+calibration tensors: 936
+calibration table: /home/ubuntu/supership_experiments_20261105/experiments/calibration_train_256_finite/calibration.flatbuffers

@@ -1,0 +1,4 @@
+selected convolution: /model/encoder/fpn_blocks.1/cv1/conv_bn_fused/Conv train activation max: 19.203224182128906 weight output channels: 512
+selected convolution: /model/encoder/fpn_blocks.1/cv4/conv_bn_fused/Conv train activation max: 38.19443893432617 weight output channels: 256
+Calibration: pre-recorded official training split, 256 images, seed 20261105
+ONNX checker passed: /dev/shm/supership_int8_fpn_selected_b8_v1/model_int8.onnx

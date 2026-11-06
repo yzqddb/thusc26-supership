@@ -1,0 +1,3 @@
+wrote 814246 detections for 4300 images in 2.554s
+run 1/1: 2.619599 s, 814246 detections, /data/supership_experiments_20261106/experiments/data_fast_workers_4300_candidate1/submission.json
+{"runs_seconds":[2.619598864],"median_seconds":2.619598864}

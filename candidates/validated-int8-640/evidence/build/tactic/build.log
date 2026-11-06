@@ -1,0 +1,42 @@
+[11/06/2026-10:41:24] [TRT] [W] CUDA lazy loading is not enabled. Enabling it can significantly reduce device memory usage and speed up TensorRT initialization. See "Lazy Loading" section of CUDA documentation https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#lazy-loading
+[11/06/2026-10:41:24] [TRT] [W] ModelImporter.cpp:459: Make sure input sizes has Int64 binding.
+[11/06/2026-10:41:24] [TRT] [W] ModelImporter.cpp:804: Make sure output labels has Int64 binding.
+network inputs: [('images', (8, 3, 640, 640)), ('sizes', (8, 2))]
+network outputs: [('labels', (8, 300)), ('boxes', (8, 300, 4)), ('scores', (8, 300))]
+[11/06/2026-10:41:24] [TRT] [W] It is suggested to disable layer timing cache while using AlgorithmSelector. Please refer to the developer guide in https://docs.nvidia.com/deeplearning/tensorrt/developer-guide/index.html#builder-layer-timing.
+stem selection: /model/backbone/stem/stem2a/conv/Conv + /model/backbone/stem/stem2a/act/Relu + PWN(model.backbone.stem.stem2a.lab.scale + ONNXTRT_Broadcast_58 + /model/backbone/stem/stem2a/lab/Mul, model.backbone.stem.stem2a.lab.bias + ONNXTRT_Broadcast_60 + /model/backbone/stem/stem2a/lab/Add) choices: 10 slow: 0x92650053128339fe remaining: 9
+  choice: 0 tactic: 0x9d9fdb5fd9945f64 implementation: 2147483657
+  choice: 1 tactic: 0x40a12e3938221818 implementation: 2147483657
+  choice: 2 tactic: 0x4fd3c46622e98342 implementation: 2147483657
+  choice: 3 tactic: 0x92ed3100c35fc43e implementation: 2147483657
+  choice: 4 tactic: 0xe0a307ffe0ffb6a5 implementation: 2147483657
+  choice: 5 tactic: 0xe9e5475c77d60638 implementation: 2147483657
+  choice: 6 tactic: 0xab0496509b88ebe0 implementation: 2147483657
+  choice: 7 tactic: 0x4037b478ce77e422 implementation: 2147483657
+  choice: 8 tactic: 0x92650053128339fe implementation: 2147483657
+  choice: 9 tactic: 0x4f3d8b11b12caca6 implementation: 2147483657
+stem selection: /model/backbone/stem/Pad_1_118 + /model/backbone/stem/stem2b/conv/Conv + /model/backbone/stem/stem2b/act/Relu + PWN(model.backbone.stem.stem2b.lab.scale + ONNXTRT_Broadcast_120 + /model/backbone/stem/stem2b/lab/Mul, model.backbone.stem.stem2b.lab.bias + ONNXTRT_Broadcast_122 + /model/backbone/stem/stem2b/lab/Add) choices: 19 slow: 0x92650053128339fe remaining: 17
+  choice: 0 tactic: 0x9d9fdb5fd9945f64 implementation: 2147483657
+  choice: 1 tactic: 0x9d9fdb5fd9945f64 implementation: 2147483657
+  choice: 2 tactic: 0x40a12e3938221818 implementation: 2147483657
+  choice: 3 tactic: 0x4fd3c46622e98342 implementation: 2147483657
+  choice: 4 tactic: 0x92ed3100c35fc43e implementation: 2147483657
+  choice: 5 tactic: 0x4fd3c46622e98342 implementation: 2147483657
+  choice: 6 tactic: 0x92ed3100c35fc43e implementation: 2147483657
+  choice: 7 tactic: 0xe0a307ffe0ffb6a5 implementation: 2147483657
+  choice: 8 tactic: 0x3f948a101b8c4067 implementation: 2147483657
+  choice: 9 tactic: 0x4640eb34c8ecc700 implementation: 2147483657
+  choice: 10 tactic: 0xb3e5ce9d1b1da232 implementation: 2147483657
+  choice: 11 tactic: 0xe0a307ffe0ffb6a5 implementation: 2147483657
+  choice: 12 tactic: 0x3f948a101b8c4067 implementation: 2147483657
+  choice: 13 tactic: 0x4640eb34c8ecc700 implementation: 2147483657
+  choice: 14 tactic: 0xb3e5ce9d1b1da232 implementation: 2147483657
+  choice: 15 tactic: 0x92650053128339fe implementation: 2147483657
+  choice: 16 tactic: 0x4f3d8b11b12caca6 implementation: 2147483657
+  choice: 17 tactic: 0x92650053128339fe implementation: 2147483657
+  choice: 18 tactic: 0x4f3d8b11b12caca6 implementation: 2147483657
+stem chosen: /model/backbone/stem/stem2a/conv/Conv + /model/backbone/stem/stem2a/act/Relu + PWN(model.backbone.stem.stem2a.lab.scale + ONNXTRT_Broadcast_58 + /model/backbone/stem/stem2a/lab/Mul, model.backbone.stem.stem2a.lab.bias + ONNXTRT_Broadcast_60 + /model/backbone/stem/stem2a/lab/Add) tactic: 0x4f3d8b11b12caca6 timing_ms: 0.0
+stem chosen: /model/backbone/stem/Pad_1_118 + /model/backbone/stem/stem2b/conv/Conv + /model/backbone/stem/stem2b/act/Relu + PWN(model.backbone.stem.stem2b.lab.scale + ONNXTRT_Broadcast_120 + /model/backbone/stem/stem2b/lab/Mul, model.backbone.stem.stem2b.lab.bias + ONNXTRT_Broadcast_122 + /model/backbone/stem/stem2b/lab/Add) tactic: 0x4f3d8b11b12caca6 timing_ms: 0.0
+stem contexts seen: ['/stem/stem2a/conv/Conv', '/stem/stem2b/conv/Conv']
+stem contexts with slow tactic excluded: ['/stem/stem2a/conv/Conv', '/stem/stem2b/conv/Conv']
+built compatible engine: /home/ubuntu/supership_experiments_20261105/experiments/int8_fpn_stem_tactic_build_v1/model_lean.engine bytes: 31671132

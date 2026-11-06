@@ -1,0 +1,10 @@
+2026-11-06T10:50:01+08:00
+Original official baseline, isolated copy after server restart; no outer pre-read.
+Linux 5.15.0-72-generic x86_64 GNU/Linux
+ldd (Ubuntu GLIBC 2.35-0ubuntu3.10) 2.35
+Python 3.10.12
+d38c83bf89d501ce3e8e62f4ac41c0476b36ca6149b82aaf8a6c34e0d24c3bd0  run.sh
+b9bc94a6209c679b32cf3cb545f1e73a0bf4c1bed4ac7a48a2e66c8d56966657  benchmark_reference.sh
+c10680c226adb4405307dbe0f6a2e1c2067c0c461a2e746f21f4ad2856823076  supership/generate_submission.py
+42a04535d33de94acc58ae3c66a9a2d161e975ee17adae6cae533770d1929c3e  weights/baseline.pth
+NVIDIA GeForce RTX 4090, 525.105.17, 24564 MiB

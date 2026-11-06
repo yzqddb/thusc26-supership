@@ -1,0 +1,6 @@
+2026-11-06T13:27:59+08:00
+CPU-only synthetic equivalence and timing diagnostic; not an end-to-end result.
+11.4.0
+e2109266e1e98a8db465b5c4de2c30da6c140b925ef82bb9e9c7e9659690e222  /data/supership_experiments_20261106/candidates/cpp_int8_graph_indirect_workers9_b8_v1/runtime/ss_json_chars.cpp
+5f9d901d3e566057e84d235d9d50b339358d1a020720237550e4e86cf3a7470a  /data/supership_experiments_20261106/experiments/staged/ss_json_fixed_fast.cpp
+adb3a2ef18900886409459bbf6ea44df85d2d45d9921f2ea5bc5b66abad3ad67  /data/supership_experiments_20261106/experiments/staged/test_json_fixed_fast.cpp

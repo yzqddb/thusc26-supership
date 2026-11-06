@@ -1,0 +1,6 @@
+[11/05/2026-23:56:04] [TRT] [W] CUDA lazy loading is not enabled. Enabling it can significantly reduce device memory usage and speed up TensorRT initialization. See "Lazy Loading" section of CUDA documentation https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#lazy-loading
+[11/05/2026-23:56:04] [TRT] [W] ModelImporter.cpp:459: Make sure input sizes has Int64 binding.
+[11/05/2026-23:56:04] [TRT] [W] ModelImporter.cpp:804: Make sure output labels has Int64 binding.
+network inputs: [('images', (8, 3, 640, 640)), ('sizes', (8, 2))]
+network outputs: [('labels', (8, 300)), ('boxes', (8, 300, 4)), ('scores', (8, 300))]
+built compatible engine: /home/ubuntu/supership_experiments_20261105/experiments/int8_fpn_selected_b8_build_v1/model_lean.engine bytes: 30977172

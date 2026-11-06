@@ -1,0 +1,1 @@
+PASS: all reference rounds and validation output are byte-identical to the saved INT8 candidate.

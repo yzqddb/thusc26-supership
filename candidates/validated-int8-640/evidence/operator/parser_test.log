@@ -1,0 +1,2 @@
+[11/05/2026-20:36:09] [TRT] [W] CUDA lazy loading is not enabled. Enabling it can significantly reduce device memory usage and speed up TensorRT initialization. See "Lazy Loading" section of CUDA documentation https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#lazy-loading
+PASS: custom-domain ONNX plugin parsed and version-compatible engine built

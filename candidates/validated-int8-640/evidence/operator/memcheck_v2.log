@@ -1,0 +1,3 @@
+========= COMPUTE-SANITIZER
+PASS: lean runtime, fused plugin and CUDA graph produce correct synthetic output
+========= ERROR SUMMARY: 0 errors

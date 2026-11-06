@@ -1,0 +1,40 @@
+==> output/reference_submission.run1.json
+Evaluate annotation type *bbox*
+COCOeval_opt.evaluate() finished...
+DONE (t=0.17s).
+Accumulating evaluation results...
+COCOeval_opt.accumulate() finished...
+DONE (t=0.00s).
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.687
+ Average Precision  (AP) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.788
+ Average Precision  (AP) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.766
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = -1.000
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.498
+ Average Precision  (AP) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.728
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=  1 ] = 0.516
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets= 10 ] = 0.842
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area=   all | maxDets=100 ] = 0.875
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area= small | maxDets=100 ] = -1.000
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area=medium | maxDets=100 ] = 0.806
+ Average Recall     (AR) @[ IoU=0.50:0.95 | area= large | maxDets=100 ] = 0.888
+ Average Recall     (AR) @[ IoU=0.50      | area=   all | maxDets=100 ] = 0.991
+ Average Recall     (AR) @[ IoU=0.75      | area=   all | maxDets=100 ] = 0.941
+
+headline metrics:
+  mAP@[.5:.95]   0.6874
+  AP@0.50        0.7883
+  AP@0.75        0.7658
+  AP (small)     -1.0000
+  AP (medium)    0.4978
+  AP (large)     0.7282
+  AR@1           0.5158
+  AR@10          0.8415
+  AR@100         0.8747
+  AR (small)     -1.0000
+  AR (medium)    0.8058
+  AR (large)     0.8884
+
+per-class AP@[.5:.95]:
+  0:aircraft_carrier             0.7059
+  1:warship                      0.8167
+  2:other_ship                   0.5397

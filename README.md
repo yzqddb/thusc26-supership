@@ -1,5 +1,7 @@
 # SuperShip: GPU End-to-End Inference Optimization
 
+> **Current validated candidate:** [candidates/validated-int8-640](candidates/validated-int8-640/). This is the single candidate selected from the private local experiments. The existing files at repository root describe an earlier implementation. For the candidate's environment, reproduction commands, checksums, and measured results, see [handoff](candidates/validated-int8-640/HANDOFF.md) and [reproduction guide](candidates/validated-int8-640/README_REPRODUCE.md). The official task page currently specifies one RTX 4090; the legacy baseline documentation below may contain outdated details.
+
 This repository is the public code package for the SuperShip competition task. It contains the fixed RT-DETRv4 source, the official baseline inference weight, and the reference timing/scoring tools. The public dataset is distributed separately through Tsinghua Cloud.
 
 The full competition rules are available in [COMPETITION.md](COMPETITION.md).
