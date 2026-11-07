@@ -28,7 +28,10 @@ def sha(path):
 def ensure_onnx(path, edge, batch, topk):
     if os.path.exists(path):
         return path
-    resize = "none" if edge == 640 else ("bilinear" if edge < 640 else "pil")
+    if edge >= 20000:
+        resize, edge = "yuvpil", edge - 20000
+    else:
+        resize = "none" if edge == 640 else ("bilinear" if edge < 640 else "pil")
     cmd = [sys.executable, "supership/export_fused.py", "--resize", resize, "--in-size", str(edge),
            "--batch", str(batch), "--topk", str(topk), "--out", path]
     subprocess.run(cmd, check=True, stdout=sys.stderr)
@@ -79,6 +82,7 @@ def parse_args():
     p.add_argument("--cache-dir", default="runtime/trt_cache")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--int8", action="store_true")
+    p.add_argument("--yuv-edges", default="", help="square 4:2:0 sizes decoded to YUV, converted in-engine")
     p.add_argument("--half-edges", default="", help="square sizes decoded at 1/2 scale (DCT domain)")
     return p.parse_args()
 
@@ -88,6 +92,7 @@ def main():
     half = [int(e) for e in args.half_edges.split(",") if e]
     edges = [640] + [int(e) for e in args.edges.split(",") if e and int(e) != 640]
     edges += [h // 2 for h in half if h // 2 not in edges]
+    edges += [20000 + int(e) for e in args.yuv_edges.split(",") if e]
     engines = {}
     for edge in edges:
         onnx = os.path.join(args.runtime_dir, "ship_e%d_b%d_k%d.onnx" % (edge, args.batch_size, args.topk))

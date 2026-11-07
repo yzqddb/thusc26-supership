@@ -41,6 +41,16 @@ class ImageCalibrator:
                 return outer.batch
 
             def get_batch(self, names):
+                try:
+                    return self._get_batch(names)
+                except Exception:
+                    import traceback
+
+                    traceback.print_exc()
+                    sys.stderr.flush()
+                    return None
+
+            def _get_batch(self, names):
                 if outer.pos + outer.batch > len(outer.files):
                     return None
                 arr = []
@@ -75,7 +85,8 @@ def build_engine(onnx_path, engine_path, fp16=True, int8=False, level=3, workspa
                  timing_cache=None, fp32_layers=(), verbose=False, calib_dir=None, calib_cache=None,
                  int8_only=None):
     trt = _trt()
-    logger = trt.Logger(trt.Logger.VERBOSE if verbose else trt.Logger.WARNING)
+    logger = trt.Logger(trt.Logger.VERBOSE if verbose else (
+        trt.Logger.INFO if os.environ.get("SS_TRT_INFO") == "1" else trt.Logger.WARNING))
     builder = trt.Builder(logger)
     network = builder.create_network(0)
     parser = trt.OnnxParser(network, logger)
@@ -89,7 +100,10 @@ def build_engine(onnx_path, engine_path, fp16=True, int8=False, level=3, workspa
     config.builder_optimization_level = level
     if fp16:
         config.set_flag(trt.BuilderFlag.FP16)
-    if int8:
+    has_qdq = any(network.get_layer(i).type == trt.LayerType.QUANTIZE for i in range(network.num_layers))
+    if has_qdq:
+        config.set_flag(trt.BuilderFlag.INT8)  # explicit quantization: scales come from Q/DQ
+    elif int8:
         config.set_flag(trt.BuilderFlag.INT8)
         shape = network.get_input(0).shape
         cal = ImageCalibrator(calib_dir, int(shape[1]), int(shape[0]), cache_file=calib_cache)

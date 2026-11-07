@@ -39,3 +39,24 @@ int ss_decode_rgb(const unsigned char *data, size_t size, int num, int denom,
     *out_h = sh;
     return 0;
 }
+
+// Decodes to planar YUV (no chroma upsampling, no color conversion). Planes are packed
+// back to back without padding (align 1). Returns 0 or -1.
+int ss_decode_yuv(const unsigned char *data, size_t size, unsigned char *dst, size_t capacity,
+                  int *out_w, int *out_h, int *subsamp) {
+    if (ensure()) return -1;
+    if (tj3DecompressHeader(handle, data, size)) return -1;
+    int w = tj3Get(handle, TJPARAM_JPEGWIDTH), h = tj3Get(handle, TJPARAM_JPEGHEIGHT);
+    int ss = tj3Get(handle, TJPARAM_SUBSAMP);
+    tjscalingfactor sf = {1, 1};
+    tj3SetScalingFactor(handle, sf);
+    size_t need = tj3YUVBufSize(w, 1, h, ss);
+    if (need > capacity) return -2;
+    if (tj3DecompressToYUV8(handle, data, size, dst, 1)) {
+        if (tj3GetErrorCode(handle) == TJERR_FATAL) return -1;
+    }
+    *out_w = w;
+    *out_h = h;
+    *subsamp = ss;
+    return 0;
+}

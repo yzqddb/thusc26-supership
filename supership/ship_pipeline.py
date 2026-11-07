@@ -61,7 +61,13 @@ def load_decoder():
     lib.ss_decode_rgb.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
                                   ctypes.c_void_p, ctypes.c_size_t,
                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    lib.ss_decode_yuv.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+                                  ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                  ctypes.POINTER(ctypes.c_int)]
     return lib
+
+
+YUV = 20000  # engine key offset for planar-YUV-input engines: key = YUV + edge
 
 
 def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_sizes=(), dec=None):
@@ -126,6 +132,11 @@ def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_s
             off = slot * slot_bytes
             ok = dec.ss_header(data_ptr, size, ctypes.byref(W), ctypes.byref(H), ctypes.byref(S)) == 0
             w, h = W.value, H.value
+            if ok and w == h and S.value == 2 and (YUV + w) in engine_sizes:
+                if dec.ss_decode_yuv(data_ptr, size, base_ptr + off, slot_bytes,
+                                     ctypes.byref(OW), ctypes.byref(OH), ctypes.byref(S)) == 0:
+                    out.append(rec.pack(index, slot, w, h, YUV + w))
+                    continue
             if ok and w == h and w in half_sizes:
                 if dec.ss_decode_rgb(data_ptr, size, 1, 2, base_ptr + off, slot_bytes,
                                      ctypes.byref(OW), ctypes.byref(OH)) == 0:
@@ -241,7 +252,7 @@ class ShipDetector:
         self.engine_paths = dict(engines)
         if 640 not in self.engine_paths:
             raise ValueError("a 640 engine is required for the fallback path")
-        max_edge = max(self.engine_paths)
+        max_edge = max(e % YUV for e in self.engine_paths)
         self.slot_bytes = max_edge * max_edge * 3
         self.nslots = slots or max(batch * 6, workers * 8)
         big = [e for e in self.engine_paths if e != 640]
@@ -407,7 +418,7 @@ class ShipDetector:
             self.turn[edge] = (self.turn[edge] + 1) % len(group)
             inp = r.tensors["images"]
             flat = inp.view(self.batch, -1)
-            per = edge * edge * 3
+            per = flat.shape[1]
             nimg = len(items)
             ta = time.perf_counter()
             out_free.acquire()

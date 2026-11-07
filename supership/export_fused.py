@@ -108,6 +108,58 @@ class PilResize(nn.Module):
         return x.to(torch.float32)
 
 
+def _fix(x):
+    return int(x * (1 << 16) + 0.5)
+
+
+class YuvToRgb(nn.Module):
+    """Planar 4:2:0 YUV (tj3DecompressToYUV8, align 1) -> int32 RGB NCHW, bit-exact with
+    libjpeg-turbo's h2v2 fancy upsampling + ycc_rgb_convert (ISLOW, default settings)."""
+
+    def __init__(self, size):
+        super().__init__()
+        assert size % 16 == 0
+        self.size = size
+        x = np.arange(256) - 128
+        one_half = 1 << 15
+        self.register_buffer("cr_r", torch.tensor([(_fix(1.40200) * v + one_half) >> 16 for v in x], dtype=torch.int32))
+        self.register_buffer("cb_b", torch.tensor([(_fix(1.77200) * v + one_half) >> 16 for v in x], dtype=torch.int32))
+        self.register_buffer("cr_g", torch.tensor([-_fix(0.71414) * v for v in x], dtype=torch.int32))
+        self.register_buffer("cb_g", torch.tensor([-_fix(0.34414) * v + one_half for v in x], dtype=torch.int32))
+
+    @staticmethod
+    def _up(c):
+        # c: int32 [B, h, w] -> [B, 2h, 2w]
+        prev = torch.cat([c[:, :1], c[:, :-1]], dim=1)
+        nxt = torch.cat([c[:, 1:], c[:, -1:]], dim=1)
+        even = c * 3 + prev
+        odd = c * 3 + nxt
+        b, h, w = c.shape
+        col = torch.stack([even, odd], dim=2).reshape(b, 2 * h, w)
+        left = torch.cat([col[:, :, :1], col[:, :, :-1]], dim=2)
+        right = torch.cat([col[:, :, 1:], col[:, :, -1:]], dim=2)
+        e = torch.div(col * 3 + left + 8, 16, rounding_mode="floor")
+        o = torch.div(col * 3 + right + 7, 16, rounding_mode="floor")
+        return torch.stack([e, o], dim=3).reshape(b, 2 * h, 2 * w)
+
+    def forward(self, flat):
+        n = self.size
+        b = flat.shape[0]
+        x = flat.to(torch.int32)
+        y = x[:, : n * n].reshape(b, n, n)
+        q = (n // 2) * (n // 2)
+        u = x[:, n * n: n * n + q].reshape(b, n // 2, n // 2)
+        v = x[:, n * n + q: n * n + 2 * q].reshape(b, n // 2, n // 2)
+        cb = self._up(u)
+        cr = self._up(v)
+        r = y + self.cr_r[cr]
+        # RIGHT_SHIFT(cb_g + cr_g, 16) is a floor; shift the operand positive first.
+        g = y + torch.div(self.cb_g[cb] + self.cr_g[cr] + (256 << 16), 1 << 16, rounding_mode="floor") - 256
+        bl = y + self.cb_b[cb]
+        rgb = torch.stack([r, g, bl], dim=1)
+        return torch.clamp(rgb, 0, 255)
+
+
 class Fused(nn.Module):
     def __init__(self, model, postprocessor, in_size, resize, net_size=640, nhwc=True, topk=300):
         super().__init__()
@@ -118,11 +170,14 @@ class Fused(nn.Module):
         self.in_size = in_size
         self.resize = resize
         self.net_size = net_size
-        self.pil = PilResize(in_size, net_size) if resize == "pil" else None
+        self.pil = PilResize(in_size, net_size) if resize in ("pil", "yuvpil") else None
+        self.yuv = YuvToRgb(in_size) if resize == "yuvpil" else None
 
     def forward(self, images, sizes):
         # TensorRT has no uint8 intermediates: cast first, then go NCHW.
-        if self.resize == "pil":
+        if self.resize == "yuvpil":
+            x = self.pil(self.yuv(images)) * (1.0 / 255.0)
+        elif self.resize == "pil":
             x = images.to(torch.int32)
             if self.nhwc:
                 x = x.permute(0, 3, 1, 2)
@@ -155,12 +210,14 @@ def main():
     p.add_argument("--config", default="configs/dfine/dfine_hgnetv2_s_supership.yml")
     p.add_argument("--weights", default="weights/baseline.pth")
     p.add_argument("--in-size", type=int, default=640)
-    p.add_argument("--resize", choices=("none", "pil", "bilinear"), default="none")
+    p.add_argument("--resize", choices=("none", "pil", "bilinear", "yuvpil"), default="none")
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--opset", type=int, default=17)
     p.add_argument("--out", required=True)
     p.add_argument("--nchw", action="store_true", help="NCHW input instead of NHWC")
     p.add_argument("--topk", type=int, default=300)
+    p.add_argument("--check-jpeg", default="", help="directory of JPEGs for the YUV emulation check")
+    p.add_argument("--check-count", type=int, default=20)
     p.add_argument("--check", action="store_true", help="compare the PIL emulation against PIL")
     args = p.parse_args()
 
@@ -170,6 +227,27 @@ def main():
     model, post = build(args.config, args.weights)
     fused = Fused(model, post, args.in_size, args.resize, nhwc=not args.nchw, topk=args.topk).eval()
 
+    if args.check and args.resize == "yuvpil" and args.check_jpeg:
+        sys.path.insert(0, os.path.join(os.getcwd(), "supership"))
+        import ctypes
+        from supership.ship_pipeline import load_decoder
+
+        dec = load_decoder()
+        dec.ss_decode_yuv.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t] + [ctypes.POINTER(ctypes.c_int)] * 3
+        W, H, S = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        bad = total = 0
+        files = sorted(os.listdir(args.check_jpeg))[: args.check_count]
+        for f in files:
+            blob = np.fromfile(os.path.join(args.check_jpeg, f), dtype=np.uint8)
+            yuv = np.empty(args.in_size * args.in_size * 3 // 2, dtype=np.uint8)
+            rgb = np.empty(args.in_size * args.in_size * 3, dtype=np.uint8)
+            assert dec.ss_decode_yuv(blob.ctypes.data, blob.size, yuv.ctypes.data, yuv.size, ctypes.byref(W), ctypes.byref(H), ctypes.byref(S)) == 0
+            assert dec.ss_decode_rgb(blob.ctypes.data, blob.size, 1, 1, rgb.ctypes.data, rgb.size, ctypes.byref(W), ctypes.byref(H)) == 0
+            got = fused.yuv(torch.from_numpy(yuv)[None])[0].permute(1, 2, 0).numpy().astype(np.uint8)
+            ref = rgb.reshape(args.in_size, args.in_size, 3)
+            bad += int((got != ref).sum())
+            total += ref.size
+        print("yuv emulation: %d / %d mismatching values over %d images" % (bad, total, len(files)), flush=True)
     if args.check and args.resize == "pil":
         from PIL import Image
 
@@ -181,6 +259,8 @@ def main():
         print("pil emulation: max diff %d, mismatches %d / %d" % (diff.max(), (diff > 0).sum(), diff.size), flush=True)
 
     shape = (args.batch, 3, args.in_size, args.in_size) if args.nchw else (args.batch, args.in_size, args.in_size, 3)
+    if args.resize == "yuvpil":
+        shape = (args.batch, args.in_size * args.in_size * 3 // 2)
     images = torch.randint(0, 256, shape, dtype=torch.uint8)
     sizes = torch.full((args.batch, 2), 1024.0)
     with torch.no_grad():
