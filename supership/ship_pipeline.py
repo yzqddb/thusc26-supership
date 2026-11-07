@@ -27,6 +27,12 @@ NET = 640
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+def _mark(name):
+    if os.environ.get("SS_MARKS") == "1":
+        sys.stderr.write("MARK %s %.6f\n" % (name, time.monotonic()))
+        sys.stderr.flush()
+
+
 def log(msg):
     if os.environ.get("SS_VERBOSE", "0") == "1":
         print("[ship %.3f] %s" % (time.perf_counter(), msg), file=sys.stderr, flush=True)
@@ -52,10 +58,12 @@ def load_decoder():
     so = os.path.join(HERE, "csrc", "libssdec.so")
     src = os.path.join(HERE, "csrc", "dec.c")
     if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+        rt = os.path.join(os.getcwd(), "runtime")
+        flags = "-I%s/include -L%s/lib -Wl,-rpath,'$ORIGIN/../../runtime/lib'" % (rt, rt)
         prefix = os.environ.get("CONDA_PREFIX", "")
-        inc = "-I%s/include -L%s/lib" % (prefix, prefix) if prefix else ""
-        rt = os.path.join(os.getcwd(), "runtime", "lib")
-        os.system("gcc -O2 -shared -fPIC %s -L%s -o %s %s -lturbojpeg" % (inc, rt, so, src))
+        if prefix:
+            flags += " -I%s/include -L%s/lib" % (prefix, prefix)
+        os.system("gcc -O2 -shared -fPIC %s -o %s %s -lturbojpeg" % (flags, so, src))
     lib = ctypes.CDLL(so)
     lib.ss_header.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.POINTER(ctypes.c_int)] * 3
     lib.ss_decode_rgb.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
@@ -244,7 +252,9 @@ class Formatter:
 
 class ShipDetector:
     def __init__(self, engines, batch=16, workers=8, slots=None, keep=100, threshold=0.0,
-                 device="cuda:0", warmup=True, half_sizes=()):
+                 device="cuda:0", warmup=True, half_sizes=(), pre_sizes=(), pre_yuv=False):
+        """pre_sizes: square edges handled by the GPU preprocessing kernels (decode to YUV when
+        pre_yuv, else RGB) feeding the 640 engine."""
         """engines: {input_edge: engine_path}; edge 640 means 'already resized'."""
         self.batch = batch
         self.keep = keep
@@ -252,10 +262,22 @@ class ShipDetector:
         self.engine_paths = dict(engines)
         if 640 not in self.engine_paths:
             raise ValueError("a 640 engine is required for the fallback path")
-        max_edge = max(e % YUV for e in self.engine_paths)
-        self.slot_bytes = max_edge * max_edge * 3
-        self.nslots = slots or max(batch * 6, workers * 8)
+        self.pre_sizes = sorted(set(int(x) for x in pre_sizes))
+        self.pre_keys = set(self.pre_sizes) | set(YUV + x for x in self.pre_sizes)
+        # Slot size: the largest payload a worker will place in the ring. Pinned (registered)
+        # host memory costs ~0.4 ms/MB at process exit, inside the timed window, so keep it small.
+        need = [NET * NET * 3]
+        for e in self.engine_paths:
+            if e >= YUV:
+                need.append((e - YUV) ** 2 * 3 // 2)
+            elif e != 640:
+                need.append(e * e * 3)
+        for x in self.pre_sizes:
+            need.append(x * x * 3 // 2 if pre_yuv else x * x * 3)
+        self.slot_bytes = (max(need) + 4095) // 4096 * 4096
+        self.nslots = int(os.environ.get("SS_SLOTS", "0")) or slots or batch * 2 + 8
         big = [e for e in self.engine_paths if e != 640]
+        big += list(self.pre_sizes) + ([YUV + x for x in self.pre_sizes] if pre_yuv else [])
         half = [h for h in half_sizes if h // 2 in self.engine_paths]
         # Fork before CUDA exists in this process.
         self.pool = DecodePool(workers, self.nslots, self.slot_bytes, big, half)
@@ -289,11 +311,28 @@ class ShipDetector:
                 r.capture()
                 r.free_event = None  # compute that last read this context's inputs
         self.topk = self.runners[640][0].tensors["scores"].shape[1]
+        self.pre = None
+        if self.pre_sizes:
+            from supership.gpu_pre import GpuPre
+
+            self.pre = GpuPre(self.pre_sizes, batch, device=device)
+            smax = max(self.pre_sizes)
+            for r in self.runners[640]:
+                r.stage = torch.empty((batch, smax * smax * 3), dtype=torch.uint8, device=self.device)
+            # warm the kernels up
+            r0 = self.runners[640][0]
+            for x in self.pre_sizes:
+                self.pre.run("rgb", r0.stage, x, batch, r0.tensors["images"], self.stream.cuda_stream)
+                self.pre.run("yuv", r0.stage, x, batch, r0.tensors["images"], self.stream.cuda_stream)
+            self.stream.synchronize()
         self.keep = min(self.keep, self.topk)
         # Pin the shared ring so H2D copies DMA straight from it.
         self.ring = torch.frombuffer(self.pool.region, dtype=torch.uint8)
-        rc = torch.cuda.cudart().cudaHostRegister(self.ring.data_ptr(), self.ring.numel(), 0)
-        self.pinned = int(rc) == 0 if not isinstance(rc, tuple) else int(rc[0]) == 0
+        if os.environ.get("SS_NO_REGISTER") == "1":
+            self.pinned = False
+        else:
+            rc = torch.cuda.cudart().cudaHostRegister(self.ring.data_ptr(), self.ring.numel(), 0)
+            self.pinned = int(rc) == 0 if not isinstance(rc, tuple) else int(rc[0]) == 0
         log("ring registered=%s is_pinned=%s" % (self.pinned, self.ring[:16].is_pinned()))
         # Host output buffers (double buffered per in-flight batch).
         self.nout = 4
@@ -323,6 +362,7 @@ class ShipDetector:
     def run(self, image_dir, meta_file, output_file):
         torch = self.torch
         t0 = time.perf_counter()
+        _mark("run_start")
         with open(meta_file, "rb") as fh:
             meta = json.loads(fh.read())
         images = meta["images"]
@@ -413,12 +453,22 @@ class ShipDetector:
 
         def launch(edge, items):
             nonlocal kslot, launched
-            group = self.runners[edge]
-            r = group[self.turn[edge]]
-            self.turn[edge] = (self.turn[edge] + 1) % len(group)
-            inp = r.tensors["images"]
-            flat = inp.view(self.batch, -1)
-            per = flat.shape[1]
+            pre_kind = None
+            if edge in self.pre_keys:
+                pre_kind = "yuv" if edge >= YUV else "rgb"
+                src_edge = edge % YUV
+                gkey = 640
+            else:
+                gkey = edge
+            group = self.runners[gkey]
+            r = group[self.turn[gkey]]
+            self.turn[gkey] = (self.turn[gkey] + 1) % len(group)
+            if pre_kind:
+                flat = r.stage
+                per = src_edge * src_edge * 3 if pre_kind == "rgb" else src_edge * src_edge * 3 // 2
+            else:
+                flat = r.tensors["images"].view(self.batch, -1)
+                per = flat.shape[1]
             nimg = len(items)
             ta = time.perf_counter()
             out_free.acquire()
@@ -441,12 +491,15 @@ class ShipDetector:
                     self.copy_stream.wait_event(r.free_event)
                 for j, (index, slot, w, hh) in enumerate(items):
                     src = self.ring[slot * self.slot_bytes: slot * self.slot_bytes + per]
-                    flat[j].copy_(src, non_blocking=True)
+                    flat[j, :per].copy_(src, non_blocking=True)
                 r.tensors["sizes"].copy_(sz, non_blocking=True)
                 cev = torch.cuda.Event()
                 cev.record(self.copy_stream)
             copy_done.append((cev, [it[1] for it in items]))
             self.stream.wait_event(cev)
+            if pre_kind:
+                src_view = r.stage[:, :per]
+                self.pre.run(pre_kind, src_view, src_edge, nimg, r.tensors["images"], self.stream.cuda_stream)
             r.launch()
             fev = torch.cuda.Event()
             fev.record(self.stream)
@@ -494,15 +547,19 @@ class ShipDetector:
                         done += len(lst)
                 pending = {}
         t_loop = time.perf_counter()
+        _mark("loop_done")
         # Workers are no longer needed: stop them while the GPU drains.
         self.pool.kill()
+        _mark("workers_killed")
         wq.put(None)
         wt.join()
         if state["error"] is not None:
             raise state["error"]
         os.write(out_fd, b"]")
+        _mark("written")
         os.fsync(out_fd)
         os.close(out_fd)
+        _mark("fsynced")
         t_end = time.perf_counter()
         log("images=%d dets=%d loop=%.3f total=%.3f wait_dec=%.3f wait_out=%.3f first_launch=%.3f" % (
             n, state["count"], t_loop - t0, t_end - t0, stats["wait_dec"], stats["wait_out"],

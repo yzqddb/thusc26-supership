@@ -15,6 +15,15 @@ import sys
 sys.path.insert(0, os.getcwd())
 
 READY_MARKER = "THU_RS_READY"
+_MARKS = os.environ.get("SS_MARKS") == "1"
+
+
+def mark(name):
+    if _MARKS:
+        import time
+
+        sys.stderr.write("MARK %s %.6f\n" % (name, time.monotonic()))
+        sys.stderr.flush()
 
 
 def sha(path):
@@ -82,6 +91,8 @@ def parse_args():
     p.add_argument("--cache-dir", default="runtime/trt_cache")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--int8", action="store_true")
+    p.add_argument("--pre-edges", default="", help="square sizes resized by the GPU kernels into the 640 engine")
+    p.add_argument("--pre-yuv", action="store_true", help="decode --pre-edges images to YUV (4:2:0) on the CPU")
     p.add_argument("--yuv-edges", default="", help="square 4:2:0 sizes decoded to YUV, converted in-engine")
     p.add_argument("--half-edges", default="", help="square sizes decoded at 1/2 scale (DCT domain)")
     return p.parse_args()
@@ -113,11 +124,13 @@ def main():
     from supership.ship_pipeline import ShipDetector
 
     det = ShipDetector(built, batch=args.batch_size, workers=args.workers, keep=args.keep,
-                       threshold=args.threshold, device=args.device, half_sizes=half)
+                       threshold=args.threshold, device=args.device, half_sizes=half,
+                       pre_sizes=[int(e) for e in args.pre_edges.split(",") if e], pre_yuv=args.pre_yuv)
 
     if args.worker:
         print(READY_MARKER, flush=True)
         line = sys.stdin.readline()
+        mark("request")
         if not line:
             raise RuntimeError("stdin closed before an inference request was received")
         req = json.loads(line)
@@ -126,6 +139,7 @@ def main():
         stats = det.run(args.img_folder, args.ann_file, args.output)
     sys.stderr.write("wrote %d detections for %d images in %.3fs\n"
                      % (stats["detections"], stats["images"], stats["seconds"]))
+    mark("before_exit")
     sys.stderr.flush()
     sys.stdout.flush()
     os._exit(0)
