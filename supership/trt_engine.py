@@ -132,16 +132,19 @@ def build_engine(onnx_path, engine_path, fp16=True, int8=False, level=3, workspa
 class TrtRunner:
     """Run a serialized engine on torch CUDA tensors, optionally through a CUDA graph."""
 
-    def __init__(self, engine_path, device="cuda:0"):
+    def __init__(self, engine_path, device="cuda:0", share=None):
         import torch
 
         trt = _trt()
         self.torch = torch
         self.device = torch.device(device)
-        self.logger = trt.Logger(trt.Logger.WARNING)
-        self.runtime = trt.Runtime(self.logger)
-        with open(engine_path, "rb") as handle:
-            self.engine = self.runtime.deserialize_cuda_engine(handle.read())
+        if share is not None:  # second execution context on the same engine
+            self.logger, self.runtime, self.engine = share.logger, share.runtime, share.engine
+        else:
+            self.logger = trt.Logger(trt.Logger.WARNING)
+            self.runtime = trt.Runtime(self.logger)
+            with open(engine_path, "rb") as handle:
+                self.engine = self.runtime.deserialize_cuda_engine(handle.read())
         self.context = self.engine.create_execution_context()
         dtypes = {
             trt.uint8: torch.uint8, trt.float32: torch.float32, trt.float16: torch.float16,

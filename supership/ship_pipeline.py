@@ -48,20 +48,59 @@ def _load_turbo():
     return TurboJPEG()
 
 
-def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_sizes=()):
+def load_decoder():
+    so = os.path.join(HERE, "csrc", "libssdec.so")
+    src = os.path.join(HERE, "csrc", "dec.c")
+    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+        prefix = os.environ.get("CONDA_PREFIX", "")
+        inc = "-I%s/include -L%s/lib" % (prefix, prefix) if prefix else ""
+        rt = os.path.join(os.getcwd(), "runtime", "lib")
+        os.system("gcc -O2 -shared -fPIC %s -L%s -o %s %s -lturbojpeg" % (inc, rt, so, src))
+    lib = ctypes.CDLL(so)
+    lib.ss_header.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.POINTER(ctypes.c_int)] * 3
+    lib.ss_decode_rgb.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_void_p, ctypes.c_size_t,
+                                  ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    return lib
+
+
+def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_sizes=(), dec=None):
     try:
         ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG SIGKILL
     except Exception:
         pass
-    from turbojpeg import TJPF_RGB
-
-    jpeg = _load_turbo()
-    buf = np.frombuffer(region, dtype=np.uint8)
-    rf = os.fdopen(task_r, "rb", buffering=0)
-    paths = None
     import struct
 
-    rec = struct.Struct("<iiiii")  # index, slot, width, height, kind(edge or 0 for 640)
+    buf = np.frombuffer(region, dtype=np.uint8)
+    base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(region))
+    rf = os.fdopen(task_r, "rb", buffering=0)
+    paths = None
+    rec = struct.Struct("<iiiii")  # index, slot, width, height, edge (0 = already 640)
+    W, H, S = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    OW, OH = ctypes.c_int(), ctypes.c_int()
+    data = bytearray(4 << 20)
+    data_ptr = ctypes.addressof(ctypes.c_char.from_buffer(data))
+    scratch = np.empty(slot_bytes * 4, dtype=np.uint8)
+
+    def read_file(path):
+        nonlocal data, data_ptr
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            size = os.fstat(fd).st_size
+            if size > len(data):
+                data = bytearray(size + (1 << 20))
+                data_ptr = ctypes.addressof(ctypes.c_char.from_buffer(data))
+            mv = memoryview(data)
+            got = 0
+            while got < size:
+                n = os.readv(fd, [mv[got:size]])
+                if n <= 0:
+                    break
+                got += n
+            return got
+        finally:
+            os.close(fd)
+
     while True:
         head = rf.read(8)
         if len(head) < 8:
@@ -76,44 +115,45 @@ def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_s
         if kind == 0:  # path list
             paths = payload.decode("utf-8").split("\n")
             continue
-        if kind == 2:  # stop
+        if kind == 2:
             os._exit(0)
-        # kind 1: work item list of (index, slot) pairs
         items = np.frombuffer(payload, dtype=np.int32).reshape(-1, 2)
         out = []
         for index, slot in items:
             index = int(index)
             slot = int(slot)
-            with open(paths[index], "rb") as fh:
-                data = fh.read()
-            try:
-                if half_sizes:
-                    hw = jpeg.decode_header(data)
-                    if hw[0] == hw[1] and hw[0] in half_sizes:
-                        rgb = jpeg.decode(data, pixel_format=TJPF_RGB, scaling_factor=(1, 2))
-                        h2, w2 = rgb.shape[0], rgb.shape[1]
-                        base = slot * slot_bytes
-                        buf[base: base + w2 * h2 * 3] = rgb.reshape(-1)
-                        out.append(rec.pack(index, slot, hw[0], hw[1], w2))
-                        continue
-                rgb = jpeg.decode(data, pixel_format=TJPF_RGB)
-            except Exception:
-                from PIL import Image
+            size = read_file(paths[index])
+            off = slot * slot_bytes
+            ok = dec.ss_header(data_ptr, size, ctypes.byref(W), ctypes.byref(H), ctypes.byref(S)) == 0
+            w, h = W.value, H.value
+            if ok and w == h and w in half_sizes:
+                if dec.ss_decode_rgb(data_ptr, size, 1, 2, base_ptr + off, slot_bytes,
+                                     ctypes.byref(OW), ctypes.byref(OH)) == 0:
+                    out.append(rec.pack(index, slot, w, h, OW.value))
+                    continue
+            if ok and w == h and w in engine_sizes and w * h * 3 <= slot_bytes:
+                if dec.ss_decode_rgb(data_ptr, size, 1, 1, base_ptr + off, slot_bytes,
+                                     ctypes.byref(OW), ctypes.byref(OH)) == 0:
+                    out.append(rec.pack(index, slot, w, h, w))
+                    continue
+            # Generic path: full decode, then PIL's resize (exactly the baseline transform).
+            from PIL import Image
+
+            rgb = None
+            if ok and w * h * 3 <= scratch.size:
+                if dec.ss_decode_rgb(data_ptr, size, 1, 1, scratch.ctypes.data, scratch.size,
+                                     ctypes.byref(OW), ctypes.byref(OH)) == 0:
+                    rgb = scratch[: w * h * 3].reshape(h, w, 3)
+            if rgb is None:
                 import io
 
-                rgb = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
-            h, w = rgb.shape[0], rgb.shape[1]
-            base = slot * slot_bytes
-            if w == h and w in engine_sizes and w * h * 3 <= slot_bytes:
-                buf[base: base + w * h * 3] = rgb.reshape(-1)
-                edge = w
+                im = Image.open(io.BytesIO(bytes(data[:size]))).convert("RGB")
+                w, h = im.size
             else:
-                from PIL import Image
-
-                small = np.asarray(Image.fromarray(rgb).resize((NET, NET), Image.BILINEAR))
-                buf[base: base + NET * NET * 3] = small.reshape(-1)
-                edge = 0
-            out.append(rec.pack(index, slot, w, h, edge))
+                im = Image.fromarray(rgb)
+            small = np.asarray(im.resize((NET, NET), Image.BILINEAR))
+            buf[off: off + NET * NET * 3] = small.reshape(-1)
+            out.append(rec.pack(index, slot, w, h, 0))
         os.write(result_w, b"".join(out))
 
 
@@ -126,6 +166,7 @@ class DecodePool:
         self.result_r, self.result_w = os.pipe()
         self.task_w = []
         self.pids = []
+        dec = load_decoder()
         for wid in range(workers):
             r, w = os.pipe()
             pid = os.fork()
@@ -134,7 +175,7 @@ class DecodePool:
                 os.close(self.result_r)
                 for other in self.task_w:
                     os.close(other)
-                _worker_main(wid, self.region, slot_bytes, r, self.result_w, set(engine_sizes), set(half_sizes))
+                _worker_main(wid, self.region, slot_bytes, r, self.result_w, set(engine_sizes), set(half_sizes), dec)
                 os._exit(0)
             os.close(r)
             self.task_w.append(w)
@@ -171,7 +212,7 @@ class Formatter:
         so = os.path.join(HERE, "csrc", "libssfmt.so")
         src = os.path.join(HERE, "csrc", "fmt.c")
         if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
-            os.system("gcc -O3 -march=x86-64-v2 -shared -fPIC -o %s %s -lm" % (so, src))
+            os.system("gcc -O3 -shared -fPIC -o %s %s -lm" % (so, src))
         self.lib = ctypes.CDLL(so)
         f = self.lib.format_batch
         f.restype = ctypes.c_longlong
@@ -215,26 +256,34 @@ class ShipDetector:
         self.torch = torch
         self.device = torch.device(device)
         torch.cuda.set_device(self.device)
+        # Two execution contexts (own input/output buffers + CUDA graph) per engine, used
+        # alternately, so the H2D copy of batch k+1 overlaps the compute of batch k.
+        self.nctx = int(os.environ.get("SS_CONTEXTS", "2"))
         self.runners = {}
         for edge, path in self.engine_paths.items():
-            r = TrtRunner(path, device)
-            if r.batch != batch:
-                raise ValueError("engine %s has batch %d, expected %d" % (path, r.batch, batch))
-            self.runners[edge] = r
+            first = TrtRunner(path, device)
+            if first.batch != batch:
+                raise ValueError("engine %s has batch %d, expected %d" % (path, first.batch, batch))
+            group = [first] + [TrtRunner(path, device, share=first) for _ in range(self.nctx - 1)]
+            self.runners[edge] = group
+        self.turn = {edge: 0 for edge in self.runners}
         # One compute stream shared by all engines.
         self.stream = torch.cuda.Stream(device=self.device)
         self.copy_stream = torch.cuda.Stream(device=self.device)
-        for r in self.runners.values():
-            r.stream = self.stream
-            r.tensors["images"].zero_()
-            r.tensors["sizes"].fill_(1024.0)
-            r.capture()
-        self.topk = self.runners[640].tensors["scores"].shape[1]
+        for group in self.runners.values():
+            for r in group:
+                r.stream = self.stream
+                r.tensors["images"].zero_()
+                r.tensors["sizes"].fill_(1024.0)
+                r.capture()
+                r.free_event = None  # compute that last read this context's inputs
+        self.topk = self.runners[640][0].tensors["scores"].shape[1]
         self.keep = min(self.keep, self.topk)
         # Pin the shared ring so H2D copies DMA straight from it.
         self.ring = torch.frombuffer(self.pool.region, dtype=torch.uint8)
         rc = torch.cuda.cudart().cudaHostRegister(self.ring.data_ptr(), self.ring.numel(), 0)
         self.pinned = int(rc) == 0 if not isinstance(rc, tuple) else int(rc[0]) == 0
+        log("ring registered=%s is_pinned=%s" % (self.pinned, self.ring[:16].is_pinned()))
         # Host output buffers (double buffered per in-flight batch).
         self.nout = 4
         self.host_out = []
@@ -247,9 +296,10 @@ class ShipDetector:
             })
         self.text = [np.empty(batch * keep * 160 + 16, dtype=np.uint8) for _ in range(self.nout)]
         if warmup:
-            for r in self.runners.values():
-                for _ in range(3):
-                    r.launch()
+            for group in self.runners.values():
+                for r in group:
+                    for _ in range(3):
+                        r.launch()
             self.stream.synchronize()
             # Warm the formatter too.
             ids = np.zeros(batch, dtype=np.int64)
@@ -334,6 +384,7 @@ class ShipDetector:
         dispatch.w = 0
         dispatch()
 
+        stats = {"wait_out": 0.0, "wait_dec": 0.0}
         pending = {}  # edge -> list of (index, slot, w, h)
         done = 0
         received = 0
@@ -351,12 +402,16 @@ class ShipDetector:
 
         def launch(edge, items):
             nonlocal kslot, launched
-            r = self.runners[edge]
+            group = self.runners[edge]
+            r = group[self.turn[edge]]
+            self.turn[edge] = (self.turn[edge] + 1) % len(group)
             inp = r.tensors["images"]
             flat = inp.view(self.batch, -1)
             per = edge * edge * 3
             nimg = len(items)
+            ta = time.perf_counter()
             out_free.acquire()
+            stats["wait_out"] += time.perf_counter() - ta
             if state["error"] is not None:
                 raise state["error"]
             k = kslot
@@ -371,7 +426,8 @@ class ShipDetector:
                 sz_np[j] = sz_np[nimg - 1]
             # H2D on the copy stream, then compute waits.
             with torch.cuda.stream(self.copy_stream):
-                self.copy_stream.wait_stream(self.stream)  # previous replay finished reading inputs
+                if r.free_event is not None:  # the replay that last read these inputs
+                    self.copy_stream.wait_event(r.free_event)
                 for j, (index, slot, w, hh) in enumerate(items):
                     src = self.ring[slot * self.slot_bytes: slot * self.slot_bytes + per]
                     flat[j].copy_(src, non_blocking=True)
@@ -381,6 +437,9 @@ class ShipDetector:
             copy_done.append((cev, [it[1] for it in items]))
             self.stream.wait_event(cev)
             r.launch()
+            fev = torch.cuda.Event()
+            fev.record(self.stream)
+            r.free_event = fev
             with torch.cuda.stream(self.stream):
                 h["labels"].copy_(r.tensors["labels"], non_blocking=True)
                 h["boxes"].copy_(r.tensors["boxes"], non_blocking=True)
@@ -390,6 +449,8 @@ class ShipDetector:
             bids = ids[[it[0] for it in items]]
             wq.put((ev, k, nimg, bids))
             launched += nimg
+            if "first" not in stats:
+                stats["first"] = time.perf_counter() - t0
 
         while done < n:
             release_copied()
@@ -397,7 +458,9 @@ class ShipDetector:
             if next_task - received == 0 and next_task < n:
                 release_copied(block=True)
                 dispatch()
+            ta = time.perf_counter()
             data = rf.read(rec.size * 64)
+            stats["wait_dec"] += time.perf_counter() - ta
             if not data:
                 raise RuntimeError("decode workers exited early")
             data = leftover + data
@@ -430,5 +493,7 @@ class ShipDetector:
         os.fsync(out_fd)
         os.close(out_fd)
         t_end = time.perf_counter()
-        log("images=%d dets=%d loop=%.3f total=%.3f" % (n, state["count"], t_loop - t0, t_end - t0))
+        log("images=%d dets=%d loop=%.3f total=%.3f wait_dec=%.3f wait_out=%.3f first_launch=%.3f" % (
+            n, state["count"], t_loop - t0, t_end - t0, stats["wait_dec"], stats["wait_out"],
+            stats.get("first", 0.0)))
         return {"images": n, "detections": state["count"], "seconds": t_end - t0}
