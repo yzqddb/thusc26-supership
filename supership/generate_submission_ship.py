@@ -93,6 +93,8 @@ def parse_args():
     p.add_argument("--int8", action="store_true")
     p.add_argument("--pre-edges", default="", help="square sizes resized by the GPU kernels into the 640 engine")
     p.add_argument("--pre-yuv", action="store_true", help="decode --pre-edges images to YUV (4:2:0) on the CPU")
+    p.add_argument("--pre-coef", action="store_true",
+                   help="Huffman-only CPU decode; dequantization + IDCT on the GPU (bit-exact)")
     p.add_argument("--yuv-edges", default="", help="square 4:2:0 sizes decoded to YUV, converted in-engine")
     p.add_argument("--half-edges", default="", help="square sizes decoded at 1/2 scale (DCT domain)")
     return p.parse_args()
@@ -125,7 +127,7 @@ def main():
 
     det = ShipDetector(built, batch=args.batch_size, workers=args.workers, keep=args.keep,
                        threshold=args.threshold, device=args.device, half_sizes=half,
-                       pre_sizes=[int(e) for e in args.pre_edges.split(",") if e], pre_yuv=args.pre_yuv)
+                       pre_sizes=[int(e) for e in args.pre_edges.split(",") if e], pre_yuv=args.pre_yuv, pre_coef=args.pre_coef)
 
     if args.worker:
         print(READY_MARKER, flush=True)

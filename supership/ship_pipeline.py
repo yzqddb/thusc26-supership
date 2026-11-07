@@ -56,14 +56,15 @@ def _load_turbo():
 
 def load_decoder():
     so = os.path.join(HERE, "csrc", "libssdec.so")
-    src = os.path.join(HERE, "csrc", "dec.c")
-    if not os.path.exists(so) or os.path.getmtime(so) < os.path.getmtime(src):
+    src = os.path.join(HERE, "csrc", "dec.c") + " " + os.path.join(HERE, "csrc", "coef.c")
+    newest = max(os.path.getmtime(os.path.join(HERE, "csrc", f)) for f in ("dec.c", "coef.c"))
+    if not os.path.exists(so) or os.path.getmtime(so) < newest:
         rt = os.path.join(os.getcwd(), "runtime")
         flags = "-I%s/include -L%s/lib -Wl,-rpath,'$ORIGIN/../../runtime/lib'" % (rt, rt)
         prefix = os.environ.get("CONDA_PREFIX", "")
         if prefix:
             flags += " -I%s/include -L%s/lib" % (prefix, prefix)
-        os.system("gcc -O2 -shared -fPIC %s -o %s %s -lturbojpeg" % (flags, so, src))
+        os.system("gcc -O2 -shared -fPIC %s -o %s %s -lturbojpeg -ljpeg" % (flags, so, src))
     lib = ctypes.CDLL(so)
     lib.ss_header.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.POINTER(ctypes.c_int)] * 3
     lib.ss_decode_rgb.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
@@ -72,7 +73,16 @@ def load_decoder():
     lib.ss_decode_yuv.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
                                   ctypes.POINTER(ctypes.c_int)]
+    lib.ss_decode_coef.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_size_t,
+                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
     return lib
+
+
+COEF = 40000  # key offset for Huffman-only (DCT coefficient) payloads: key = COEF + edge
+
+
+def coef_bytes(edge):
+    return (256 + edge * edge * 3 // 2) * 2
 
 
 YUV = 20000  # engine key offset for planar-YUV-input engines: key = YUV + edge
@@ -140,6 +150,12 @@ def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_s
             off = slot * slot_bytes
             ok = dec.ss_header(data_ptr, size, ctypes.byref(W), ctypes.byref(H), ctypes.byref(S)) == 0
             w, h = W.value, H.value
+            if ok and w == h and S.value == 2 and (COEF + w) in engine_sizes:
+                rc = dec.ss_decode_coef(data_ptr, size, base_ptr + off, slot_bytes,
+                                        ctypes.byref(OW), ctypes.byref(OH))
+                if rc == 0:
+                    out.append(rec.pack(index, slot, w, h, COEF + w))
+                    continue
             if ok and w == h and S.value == 2 and (YUV + w) in engine_sizes:
                 if dec.ss_decode_yuv(data_ptr, size, base_ptr + off, slot_bytes,
                                      ctypes.byref(OW), ctypes.byref(OH), ctypes.byref(S)) == 0:
@@ -252,7 +268,8 @@ class Formatter:
 
 class ShipDetector:
     def __init__(self, engines, batch=16, workers=8, slots=None, keep=100, threshold=0.0,
-                 device="cuda:0", warmup=True, half_sizes=(), pre_sizes=(), pre_yuv=False):
+                 device="cuda:0", warmup=True, half_sizes=(), pre_sizes=(), pre_yuv=False,
+                 pre_coef=False):
         """pre_sizes: square edges handled by the GPU preprocessing kernels (decode to YUV when
         pre_yuv, else RGB) feeding the 640 engine."""
         """engines: {input_edge: engine_path}; edge 640 means 'already resized'."""
@@ -263,7 +280,8 @@ class ShipDetector:
         if 640 not in self.engine_paths:
             raise ValueError("a 640 engine is required for the fallback path")
         self.pre_sizes = sorted(set(int(x) for x in pre_sizes))
-        self.pre_keys = set(self.pre_sizes) | set(YUV + x for x in self.pre_sizes)
+        self.pre_keys = (set(self.pre_sizes) | set(YUV + x for x in self.pre_sizes)
+                         | set(COEF + x for x in self.pre_sizes))
         # Slot size: the largest payload a worker will place in the ring. Pinned (registered)
         # host memory costs ~0.4 ms/MB at process exit, inside the timed window, so keep it small.
         need = [NET * NET * 3]
@@ -273,11 +291,12 @@ class ShipDetector:
             elif e != 640:
                 need.append(e * e * 3)
         for x in self.pre_sizes:
-            need.append(x * x * 3 // 2 if pre_yuv else x * x * 3)
+            need.append(coef_bytes(x) if pre_coef else (x * x * 3 // 2 if pre_yuv else x * x * 3))
         self.slot_bytes = (max(need) + 4095) // 4096 * 4096
         self.nslots = int(os.environ.get("SS_SLOTS", "0")) or slots or batch * 2 + 8
         big = [e for e in self.engine_paths if e != 640]
-        big += list(self.pre_sizes) + ([YUV + x for x in self.pre_sizes] if pre_yuv else [])
+        big += list(self.pre_sizes) + ([YUV + x for x in self.pre_sizes] if (pre_yuv or pre_coef) else [])
+        big += [COEF + x for x in self.pre_sizes] if pre_coef else []
         half = [h for h in half_sizes if h // 2 in self.engine_paths]
         # Fork before CUDA exists in this process.
         self.pool = DecodePool(workers, self.nslots, self.slot_bytes, big, half)
@@ -318,7 +337,8 @@ class ShipDetector:
             self.pre = GpuPre(self.pre_sizes, batch, device=device)
             smax = max(self.pre_sizes)
             for r in self.runners[640]:
-                r.stage = torch.empty((batch, smax * smax * 3), dtype=torch.uint8, device=self.device)
+                r.stage = torch.empty((batch, max(smax * smax * 3, coef_bytes(smax))), dtype=torch.uint8,
+                                      device=self.device)
             # warm the kernels up
             r0 = self.runners[640][0]
             for x in self.pre_sizes:
@@ -455,8 +475,8 @@ class ShipDetector:
             nonlocal kslot, launched
             pre_kind = None
             if edge in self.pre_keys:
-                pre_kind = "yuv" if edge >= YUV else "rgb"
-                src_edge = edge % YUV
+                pre_kind = "coef" if edge >= COEF else ("yuv" if edge >= YUV else "rgb")
+                src_edge = edge % YUV if edge < COEF else edge - COEF
                 gkey = 640
             else:
                 gkey = edge
@@ -465,7 +485,8 @@ class ShipDetector:
             self.turn[gkey] = (self.turn[gkey] + 1) % len(group)
             if pre_kind:
                 flat = r.stage
-                per = src_edge * src_edge * 3 if pre_kind == "rgb" else src_edge * src_edge * 3 // 2
+                per = {"rgb": src_edge * src_edge * 3, "yuv": src_edge * src_edge * 3 // 2,
+                       "coef": coef_bytes(src_edge)}[pre_kind]
             else:
                 flat = r.tensors["images"].view(self.batch, -1)
                 per = flat.shape[1]
@@ -499,6 +520,8 @@ class ShipDetector:
             self.stream.wait_event(cev)
             if pre_kind:
                 src_view = r.stage[:, :per]
+                if pre_kind == "coef":
+                    src_view = r.stage.view(torch.int16)[:, : per // 2]
                 self.pre.run(pre_kind, src_view, src_edge, nimg, r.tensors["images"], self.stream.cuda_stream)
             r.launch()
             fev = torch.cuda.Event()

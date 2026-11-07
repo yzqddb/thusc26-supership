@@ -114,6 +114,111 @@ __global__ void vpass(const u8* __restrict__ inter, int S, int OUT, int taps,
     q[1] = (u8)min(max(a1 >> 22, 0), 255);
     q[2] = (u8)min(max(a2 >> 22, 0), 255);
 }
+
+// ---------------------------------------------------------------- ISLOW IDCT (jidctint.c port)
+#define CONST_BITS 13
+#define PASS1_BITS 2
+#define F0298 2446LL
+#define F0390 3196LL
+#define F0541 4433LL
+#define F0765 6270LL
+#define F0899 7373LL
+#define F1175 9633LL
+#define F1501 12299LL
+#define F1847 15137LL
+#define F1961 16069LL
+#define F2053 16819LL
+#define F2562 20995LL
+#define F3072 25172LL
+#define DESCALE(x, n) (((x) + (1LL << ((n) - 1))) >> (n))
+
+__device__ __forceinline__ u8 range_limit(long long v) {
+    int x = (int)(v & 1023);
+    x = (x ^ 512) - 512;  // signed 10-bit
+    x += 128;
+    return (u8)min(max(x, 0), 255);
+}
+
+// coef row layout per image: int16 [256 header][Y blocks][Cb blocks][Cr blocks]
+__global__ void idct_planes(const short* __restrict__ coef, long long cstride, int S,
+                            u8* __restrict__ yuv, long long ystride, int nimg) {
+    int nY = (S / 8) * (S / 8), nC = (S / 16) * (S / 16);
+    int per = nY + 2 * nC;
+    long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= (long long)per * nimg) return;
+    int b = (int)(gid / per);
+    int k = (int)(gid % per);
+    int comp, bw, idx;
+    if (k < nY) { comp = 0; bw = S / 8; idx = k; }
+    else if (k < nY + nC) { comp = 1; bw = S / 16; idx = k - nY; }
+    else { comp = 2; bw = S / 16; idx = k - nY - nC; }
+    const short* base = coef + b * cstride;
+    const short* q = base + 64 + comp * 64;
+    const short* in = base + 256 + (long long)k * 64;
+    int ws[64];
+    for (int c = 0; c < 8; c++) {
+        long long z1, z2, z3, z4, z5, t0, t1, t2, t3, t10, t11, t12, t13;
+        z2 = (long long)in[16 + c] * q[16 + c];
+        z3 = (long long)in[48 + c] * q[48 + c];
+        z1 = (z2 + z3) * F0541;
+        t2 = z1 + z3 * (-F1847);
+        t3 = z1 + z2 * F0765;
+        z2 = (long long)in[c] * q[c];
+        z3 = (long long)in[32 + c] * q[32 + c];
+        t0 = (z2 + z3) << CONST_BITS;
+        t1 = (z2 - z3) << CONST_BITS;
+        t10 = t0 + t3; t13 = t0 - t3; t11 = t1 + t2; t12 = t1 - t2;
+        t0 = (long long)in[56 + c] * q[56 + c];
+        t1 = (long long)in[40 + c] * q[40 + c];
+        t2 = (long long)in[24 + c] * q[24 + c];
+        t3 = (long long)in[8 + c] * q[8 + c];
+        z1 = t0 + t3; z2 = t1 + t2; z3 = t0 + t2; z4 = t1 + t3;
+        z5 = (z3 + z4) * F1175;
+        t0 = t0 * F0298; t1 = t1 * F2053; t2 = t2 * F3072; t3 = t3 * F1501;
+        z1 = z1 * (-F0899); z2 = z2 * (-F2562); z3 = z3 * (-F1961); z4 = z4 * (-F0390);
+        z3 += z5; z4 += z5;
+        t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
+        ws[c] = (int)DESCALE(t10 + t3, CONST_BITS - PASS1_BITS);
+        ws[56 + c] = (int)DESCALE(t10 - t3, CONST_BITS - PASS1_BITS);
+        ws[8 + c] = (int)DESCALE(t11 + t2, CONST_BITS - PASS1_BITS);
+        ws[48 + c] = (int)DESCALE(t11 - t2, CONST_BITS - PASS1_BITS);
+        ws[16 + c] = (int)DESCALE(t12 + t1, CONST_BITS - PASS1_BITS);
+        ws[40 + c] = (int)DESCALE(t12 - t1, CONST_BITS - PASS1_BITS);
+        ws[24 + c] = (int)DESCALE(t13 + t0, CONST_BITS - PASS1_BITS);
+        ws[32 + c] = (int)DESCALE(t13 - t0, CONST_BITS - PASS1_BITS);
+    }
+    int pw = comp == 0 ? S : S / 2;
+    u8* plane = yuv + b * ystride + (comp == 0 ? 0 : (long long)S * S + (comp - 1) * (long long)(S / 2) * (S / 2));
+    int by = idx / bw, bx = idx % bw;
+    for (int r = 0; r < 8; r++) {
+        const int* w = ws + r * 8;
+        long long z1, z2, z3, z4, z5, t0, t1, t2, t3, t10, t11, t12, t13;
+        z2 = w[2]; z3 = w[6];
+        z1 = (z2 + z3) * F0541;
+        t2 = z1 + z3 * (-F1847);
+        t3 = z1 + z2 * F0765;
+        t0 = ((long long)w[0] + w[4]) << CONST_BITS;
+        t1 = ((long long)w[0] - w[4]) << CONST_BITS;
+        t10 = t0 + t3; t13 = t0 - t3; t11 = t1 + t2; t12 = t1 - t2;
+        t0 = w[7]; t1 = w[5]; t2 = w[3]; t3 = w[1];
+        z1 = t0 + t3; z2 = t1 + t2; z3 = t0 + t2; z4 = t1 + t3;
+        z5 = (z3 + z4) * F1175;
+        t0 = t0 * F0298; t1 = t1 * F2053; t2 = t2 * F3072; t3 = t3 * F1501;
+        z1 = z1 * (-F0899); z2 = z2 * (-F2562); z3 = z3 * (-F1961); z4 = z4 * (-F0390);
+        z3 += z5; z4 += z5;
+        t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
+        const int sh = CONST_BITS + PASS1_BITS + 3;
+        u8* o = plane + (long long)(by * 8 + r) * pw + bx * 8;
+        o[0] = range_limit(DESCALE(t10 + t3, sh));
+        o[7] = range_limit(DESCALE(t10 - t3, sh));
+        o[1] = range_limit(DESCALE(t11 + t2, sh));
+        o[6] = range_limit(DESCALE(t11 - t2, sh));
+        o[2] = range_limit(DESCALE(t12 + t1, sh));
+        o[5] = range_limit(DESCALE(t12 - t1, sh));
+        o[3] = range_limit(DESCALE(t13 + t0, sh));
+        o[4] = range_limit(DESCALE(t13 - t0, sh));
+    }
+}
 }
 '''
 
@@ -225,7 +330,7 @@ class GpuPre:
         self.cuda.make_current(dev.index or 0)
         major, minor = torch.cuda.get_device_capability(device)
         self.funcs = self.cuda.load(self.cuda.compile(SRC, major * 10 + minor),
-                                    ["yuv_hpass", "rgb_hpass", "vpass"])
+                                    ["yuv_hpass", "rgb_hpass", "vpass", "idct_planes"])
         self.tab = torch.from_numpy(_ycc_tables()).to(dev)
         self.coef = {}
         for s in sizes:
@@ -237,6 +342,7 @@ class GpuPre:
             )
         smax = max(sizes)
         self.inter = torch.empty((batch, 3, smax, out), dtype=torch.uint8, device=dev)
+        self.yuvbuf = torch.empty((batch, smax * smax * 3 // 2), dtype=torch.uint8, device=dev)
 
     def run(self, kind, src, s, n, dst, stream):
         """src: device uint8 [batch, row] (YUV or RGB HWC rows), dst: uint8 [batch, out, out, 3]."""
@@ -246,6 +352,14 @@ class GpuPre:
         block = (128, 1, 1)
         gx = (out + 127) // 128
         stride = src.stride(0)
+        if kind == "coef":
+            # src: int16 view [batch, row]; IDCT into the YUV scratch, then the YUV passes.
+            per = (s // 8) ** 2 + 2 * (s // 16) ** 2
+            total = per * n
+            self.cuda.launch(self.funcs["idct_planes"], ((total + 127) // 128, 1, 1), block, [
+                (P, src.data_ptr()), (L, stride), (I, s), (P, self.yuvbuf.data_ptr()),
+                (L, self.yuvbuf.stride(0)), (I, n)], stream)
+            kind, src, stride = "yuv", self.yuvbuf, self.yuvbuf.stride(0)
         if kind == "yuv":
             self.cuda.launch(self.funcs["yuv_hpass"], (gx, s, n), block, [
                 (P, src.data_ptr()), (L, stride), (I, s), (I, out), (I, taps),
