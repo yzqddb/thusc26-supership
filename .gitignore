@@ -210,3 +210,10 @@ data/SuperShip/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# SuperShip local artifacts
+runtime/*.onnx
+runtime/*.onnx.tmp*
+runtime/trt_cache/
+runtime/*.cache
+supership/csrc/*.so

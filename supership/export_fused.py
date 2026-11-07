@@ -1,0 +1,217 @@
+"""Export the fused SuperShip detector (preprocess + RT-DETRv4-S + postprocess) to ONNX.
+
+Inputs
+  images : uint8 [B, 3, S, S]  RGB pixels at the decode resolution S
+  sizes  : float32 [B, 2]      original (width, height) of every image
+Outputs
+  labels : int32  [B, 300]
+  boxes  : float32 [B, 300, 4] xyxy in original image coordinates
+  scores : float32 [B, 300]
+
+Resize modes (S -> 640):
+  none     : S must be 640, the CPU already produced the network input
+  pil      : exact emulation of PIL's BILINEAR (antialiased) resample on uint8
+             images in int32 fixed point (22 fractional bits, horizontal pass,
+             uint8 rounding, vertical pass, uint8 rounding) - the baseline's
+             torchvision.v2.Resize on a PIL image
+  bilinear : plain (non-antialiased) bilinear interpolation (for upsampling)
+"""
+
+import argparse
+import math
+import os
+import sys
+
+sys.path.insert(0, os.getcwd())
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+PRECISION_BITS = 32 - 8 - 2
+
+
+def pil_bilinear_coeffs(in_size, out_size):
+    """Integer coefficients exactly as PIL's precompute_coeffs + normalize_coeffs_8bpc."""
+    scale = in_size / out_size
+    filterscale = max(scale, 1.0)
+    support = 1.0 * filterscale
+    ss = 1.0 / filterscale
+    bounds = []
+    weights = []
+    for xx in range(out_size):
+        center = (xx + 0.5) * scale
+        xmin = int(center - support + 0.5)
+        if xmin < 0:
+            xmin = 0
+        xmax = int(center + support + 0.5)
+        if xmax > in_size:
+            xmax = in_size
+        xmax -= xmin
+        k = []
+        ww = 0.0
+        for x in range(xmax):
+            t = (x + xmin - center + 0.5) * ss
+            t = abs(t)
+            w = 1.0 - t if t < 1.0 else 0.0
+            k.append(w)
+            ww += w
+        k = [w / ww if ww != 0.0 else w for w in k]
+        bounds.append((xmin, xmax))
+        weights.append(k)
+    taps = max(b[1] for b in bounds)
+    index = np.zeros((out_size, taps), dtype=np.int64)
+    kk = np.zeros((out_size, taps), dtype=np.int64)
+    for xx, ((xmin, xmax), k) in enumerate(zip(bounds, weights)):
+        for x in range(taps):
+            if x < xmax:
+                w = k[x]
+                index[xx, x] = xmin + x
+                kk[xx, x] = int(0.5 + w * (1 << PRECISION_BITS)) if w >= 0 else int(-0.5 + w * (1 << PRECISION_BITS))
+            else:
+                index[xx, x] = xmin  # weight 0
+                kk[xx, x] = 0
+    return index, kk
+
+
+class PilResize(nn.Module):
+    """uint8 [B,3,S,S] -> float [B,3,O,O] in 0..255, bit-exact PIL bilinear."""
+
+    def __init__(self, in_size, out_size):
+        super().__init__()
+        index, kk = pil_bilinear_coeffs(in_size, out_size)
+        self.taps = index.shape[1]
+        for t in range(self.taps):
+            self.register_buffer("idx%d" % t, torch.from_numpy(index[:, t].copy()))
+            self.register_buffer("kk%d" % t, torch.from_numpy(kk[:, t].astype(np.int32)))
+        self.out_size = out_size
+
+    def _pass(self, x, dim):
+        acc = None
+        for t in range(self.taps):
+            idx = getattr(self, "idx%d" % t)
+            k = getattr(self, "kk%d" % t)
+            g = torch.index_select(x, dim, idx)
+            shape = [1, 1, 1, 1]
+            shape[dim] = -1
+            term = g * k.view(shape)
+            acc = term if acc is None else acc + term
+        acc = acc + (1 << (PRECISION_BITS - 1))
+        acc = torch.div(acc, 1 << PRECISION_BITS, rounding_mode="floor")
+        return torch.clamp(acc, 0, 255)
+
+    def forward(self, x):
+        x = x.to(torch.int32)  # no-op when the caller already cast
+        x = self._pass(x, 3)  # horizontal first, like PIL
+        x = self._pass(x, 2)
+        return x.to(torch.float32)
+
+
+class Fused(nn.Module):
+    def __init__(self, model, postprocessor, in_size, resize, net_size=640, nhwc=True, topk=300):
+        super().__init__()
+        self.nhwc = nhwc
+        postprocessor.num_top_queries = topk
+        self.model = model
+        self.postprocessor = postprocessor
+        self.in_size = in_size
+        self.resize = resize
+        self.net_size = net_size
+        self.pil = PilResize(in_size, net_size) if resize == "pil" else None
+
+    def forward(self, images, sizes):
+        # TensorRT has no uint8 intermediates: cast first, then go NCHW.
+        if self.resize == "pil":
+            x = images.to(torch.int32)
+            if self.nhwc:
+                x = x.permute(0, 3, 1, 2)
+            x = self.pil(x) * (1.0 / 255.0)
+        else:
+            x = images.to(torch.float32)
+            if self.nhwc:
+                x = x.permute(0, 3, 1, 2)
+            x = x * (1.0 / 255.0)
+            if self.resize == "bilinear":
+                x = F.interpolate(x, size=(self.net_size, self.net_size), mode="bilinear", align_corners=False)
+        out = self.model(x)
+        logits = out["pred_logits"].float()
+        boxes = out["pred_boxes"].float()
+        labels, boxes, scores = self.postprocessor({"pred_logits": logits, "pred_boxes": boxes}, sizes)
+        return labels.to(torch.int32), boxes, scores
+
+
+def build(config, weights, net_size=640):
+    from supership.fast_pipeline import build_runtime_fast
+
+    cfg, model, post = build_runtime_fast(config, weights, "cpu", size=net_size)
+    model = model.deploy()
+    post = post.deploy()
+    return model, post
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", default="configs/dfine/dfine_hgnetv2_s_supership.yml")
+    p.add_argument("--weights", default="weights/baseline.pth")
+    p.add_argument("--in-size", type=int, default=640)
+    p.add_argument("--resize", choices=("none", "pil", "bilinear"), default="none")
+    p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--opset", type=int, default=17)
+    p.add_argument("--out", required=True)
+    p.add_argument("--nchw", action="store_true", help="NCHW input instead of NHWC")
+    p.add_argument("--topk", type=int, default=300)
+    p.add_argument("--check", action="store_true", help="compare the PIL emulation against PIL")
+    args = p.parse_args()
+
+    if args.resize == "none" and args.in_size != 640:
+        raise SystemExit("--resize none needs --in-size 640")
+
+    model, post = build(args.config, args.weights)
+    fused = Fused(model, post, args.in_size, args.resize, nhwc=not args.nchw, topk=args.topk).eval()
+
+    if args.check and args.resize == "pil":
+        from PIL import Image
+
+        rng = np.random.default_rng(0)
+        img = rng.integers(0, 256, (args.in_size, args.in_size, 3), dtype=np.uint8)
+        ref = np.asarray(Image.fromarray(img).resize((640, 640), Image.BILINEAR))
+        got = fused.pil(torch.from_numpy(img).permute(2, 0, 1)[None].to(torch.int32)).to(torch.uint8)[0].permute(1, 2, 0).numpy()
+        diff = np.abs(ref.astype(int) - got.astype(int))
+        print("pil emulation: max diff %d, mismatches %d / %d" % (diff.max(), (diff > 0).sum(), diff.size), flush=True)
+
+    shape = (args.batch, 3, args.in_size, args.in_size) if args.nchw else (args.batch, args.in_size, args.in_size, 3)
+    images = torch.randint(0, 256, shape, dtype=torch.uint8)
+    sizes = torch.full((args.batch, 2), 1024.0)
+    with torch.no_grad():
+        fused(images, sizes)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    final = args.out
+    args.out = final + ".tmp%d" % os.getpid()
+    torch.onnx.export(
+        fused,
+        (images, sizes),
+        args.out,
+        input_names=["images", "sizes"],
+        output_names=["labels", "boxes", "scores"],
+        opset_version=args.opset,
+        do_constant_folding=True,
+    )
+    import onnx
+
+    m = onnx.load(args.out)
+    try:
+        import onnxsim
+
+        m2, ok = onnxsim.simplify(m)
+        if ok:
+            m = m2
+            onnx.save(m, args.out)
+    except Exception as exc:
+        print("onnxsim skipped: %s" % exc, flush=True)
+    os.replace(args.out, final)
+    print("exported %s (%d nodes)" % (final, len(m.graph.node)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
