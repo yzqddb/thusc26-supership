@@ -1,0 +1,142 @@
+// Coefficient-input preprocessing for the C++ worker (images flagged already_chw == 2):
+// exact libjpeg-turbo ISLOW dequantization + IDCT, h2v2 fancy upsampling, YCbCr->RGB, then PIL
+// BILINEAR resize (horizontal pass, uint8 rounding, vertical pass, uint8 rounding) to SS_SIZE,
+// written as CHW uint8 into the engine input. Bit-exact with PIL decode + torchvision Resize.
+#include "ss_resize_variable.h"
+#include "ss_coef.h"
+
+#define CONST_BITS 13
+#define PASS1_BITS 2
+#define DESCALE(x, n) (((x) + (1LL << ((n) - 1))) >> (n))
+
+static __device__ __forceinline__ uint8_t range_limit(long long v) {
+  int x = (int)(v & 1023);
+  x = (x ^ 512) - 512;
+  x += 128;
+  return (uint8_t)min(max(x, 0), 255);
+}
+
+__global__ void ss_coef_idct(const uint8_t* const* inputs, const SSResizeInfo* info, uint8_t* yuv) {
+  constexpr int S = SS_COEF_EDGE, nY = (S / 8) * (S / 8), nC = (S / 16) * (S / 16), per = nY + 2 * nC;
+  long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (gid >= (long long)per * SS_BATCH) return;
+  int b = (int)(gid / per), k = (int)(gid % per);
+  if (info[b].already_chw != 2) return;
+  const short* base = reinterpret_cast<const short*>(inputs[info[0].input_slot] + size_t(b) * SS_RAW_STRIDE);
+  int comp, bw, idx;
+  if (k < nY) { comp = 0; bw = S / 8; idx = k; }
+  else if (k < nY + nC) { comp = 1; bw = S / 16; idx = k - nY; }
+  else { comp = 2; bw = S / 16; idx = k - nY - nC; }
+  const short* q = base + 64 + comp * 64;
+  const short* in = base + 256 + (long long)k * 64;
+  int ws[64];
+  for (int c = 0; c < 8; c++) {
+    long long z1, z2, z3, z4, z5, t0, t1, t2, t3, t10, t11, t12, t13;
+    z2 = (long long)in[16 + c] * q[16 + c]; z3 = (long long)in[48 + c] * q[48 + c];
+    z1 = (z2 + z3) * 4433LL; t2 = z1 + z3 * (-15137LL); t3 = z1 + z2 * 6270LL;
+    z2 = (long long)in[c] * q[c]; z3 = (long long)in[32 + c] * q[32 + c];
+    t0 = (z2 + z3) << CONST_BITS; t1 = (z2 - z3) << CONST_BITS;
+    t10 = t0 + t3; t13 = t0 - t3; t11 = t1 + t2; t12 = t1 - t2;
+    t0 = (long long)in[56 + c] * q[56 + c]; t1 = (long long)in[40 + c] * q[40 + c];
+    t2 = (long long)in[24 + c] * q[24 + c]; t3 = (long long)in[8 + c] * q[8 + c];
+    z1 = t0 + t3; z2 = t1 + t2; z3 = t0 + t2; z4 = t1 + t3; z5 = (z3 + z4) * 9633LL;
+    t0 *= 2446LL; t1 *= 16819LL; t2 *= 25172LL; t3 *= 12299LL;
+    z1 *= -7373LL; z2 *= -20995LL; z3 *= -16069LL; z4 *= -3196LL;
+    z3 += z5; z4 += z5; t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
+    ws[c] = (int)DESCALE(t10 + t3, CONST_BITS - PASS1_BITS);
+    ws[56 + c] = (int)DESCALE(t10 - t3, CONST_BITS - PASS1_BITS);
+    ws[8 + c] = (int)DESCALE(t11 + t2, CONST_BITS - PASS1_BITS);
+    ws[48 + c] = (int)DESCALE(t11 - t2, CONST_BITS - PASS1_BITS);
+    ws[16 + c] = (int)DESCALE(t12 + t1, CONST_BITS - PASS1_BITS);
+    ws[40 + c] = (int)DESCALE(t12 - t1, CONST_BITS - PASS1_BITS);
+    ws[24 + c] = (int)DESCALE(t13 + t0, CONST_BITS - PASS1_BITS);
+    ws[32 + c] = (int)DESCALE(t13 - t0, CONST_BITS - PASS1_BITS);
+  }
+  int pw = comp == 0 ? S : S / 2;
+  uint8_t* plane = yuv + size_t(b) * SS_COEF_YUV + (comp == 0 ? 0 : size_t(S) * S + (comp - 1) * size_t(S / 2) * (S / 2));
+  int by = idx / bw, bx = idx % bw;
+  for (int r = 0; r < 8; r++) {
+    const int* w = ws + r * 8;
+    long long z1, z2, z3, z4, z5, t0, t1, t2, t3, t10, t11, t12, t13;
+    z2 = w[2]; z3 = w[6];
+    z1 = (z2 + z3) * 4433LL; t2 = z1 + z3 * (-15137LL); t3 = z1 + z2 * 6270LL;
+    t0 = ((long long)w[0] + w[4]) << CONST_BITS; t1 = ((long long)w[0] - w[4]) << CONST_BITS;
+    t10 = t0 + t3; t13 = t0 - t3; t11 = t1 + t2; t12 = t1 - t2;
+    t0 = w[7]; t1 = w[5]; t2 = w[3]; t3 = w[1];
+    z1 = t0 + t3; z2 = t1 + t2; z3 = t0 + t2; z4 = t1 + t3; z5 = (z3 + z4) * 9633LL;
+    t0 *= 2446LL; t1 *= 16819LL; t2 *= 25172LL; t3 *= 12299LL;
+    z1 *= -7373LL; z2 *= -20995LL; z3 *= -16069LL; z4 *= -3196LL;
+    z3 += z5; z4 += z5; t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
+    const int sh = CONST_BITS + PASS1_BITS + 3;
+    uint8_t* o = plane + size_t(by * 8 + r) * pw + bx * 8;
+    o[0] = range_limit(DESCALE(t10 + t3, sh)); o[7] = range_limit(DESCALE(t10 - t3, sh));
+    o[1] = range_limit(DESCALE(t11 + t2, sh)); o[6] = range_limit(DESCALE(t11 - t2, sh));
+    o[2] = range_limit(DESCALE(t12 + t1, sh)); o[5] = range_limit(DESCALE(t12 - t1, sh));
+    o[3] = range_limit(DESCALE(t13 + t0, sh)); o[4] = range_limit(DESCALE(t13 - t0, sh));
+  }
+}
+
+static __device__ __forceinline__ int colsum(const uint8_t* c, int hw, int i, int ifar, int j) {
+  return 3 * (int)c[i * hw + j] + (int)c[ifar * hw + j];
+}
+static __device__ __forceinline__ int upsample(const uint8_t* c, int hw, int Y, int X) {
+  int i = Y >> 1, ifar = (Y & 1) ? min(i + 1, hw - 1) : max(i - 1, 0), j = X >> 1;
+  int cs = colsum(c, hw, i, ifar, j);
+  if ((X & 1) == 0) return (3 * cs + colsum(c, hw, i, ifar, max(j - 1, 0)) + 8) >> 4;
+  return (3 * cs + colsum(c, hw, i, ifar, min(j + 1, hw - 1)) + 7) >> 4;
+}
+
+// inter: [batch][3][S][SS_SIZE]
+__global__ void ss_coef_hpass(const SSResizeInfo* info, const uint8_t* yuv, const int* hidx, const int* hk,
+                              const int* tab, uint8_t* inter) {
+  constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS, hw = S / 2;
+  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, b = blockIdx.z;
+  if (x >= OUT || info[b].already_chw != 2) return;
+  const uint8_t* Yp = yuv + size_t(b) * SS_COEF_YUV;
+  const uint8_t* Up = Yp + S * S;
+  const uint8_t* Vp = Up + hw * hw;
+  int ar = 1 << 21, ag = 1 << 21, ab = 1 << 21;
+  for (int t = 0; t < taps; t++) {
+    int sx = hidx[x * taps + t], k = hk[x * taps + t];
+    int yy = Yp[y * S + sx], cb = upsample(Up, hw, y, sx), cr = upsample(Vp, hw, y, sx);
+    int r = min(max(yy + tab[cr], 0), 255);
+    int g = min(max(yy + ((tab[768 + cb] + tab[512 + cr]) >> 16), 0), 255);
+    int bl = min(max(yy + tab[256 + cb], 0), 255);
+    ar += r * k; ag += g * k; ab += bl * k;
+  }
+  size_t plane = size_t(S) * OUT, o = (size_t(b) * 3 * S + y) * OUT + x;
+  inter[o] = (uint8_t)min(max(ar >> 22, 0), 255);
+  inter[o + plane] = (uint8_t)min(max(ag >> 22, 0), 255);
+  inter[o + 2 * plane] = (uint8_t)min(max(ab >> 22, 0), 255);
+}
+
+__global__ void ss_coef_vpass(const SSResizeInfo* info, const uint8_t* inter, const int* vidx, const int* vk,
+                              uint8_t* out) {
+  constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS;
+  int x = blockIdx.x * blockDim.x + threadIdx.x, yo = blockIdx.y, b = blockIdx.z;
+  if (x >= OUT || info[b].already_chw != 2) return;
+  size_t plane = size_t(S) * OUT;
+  const uint8_t* base = inter + size_t(b) * 3 * plane;
+  int a0 = 1 << 21, a1 = 1 << 21, a2 = 1 << 21;
+  for (int t = 0; t < taps; t++) {
+    int sy = vidx[yo * taps + t], k = vk[yo * taps + t];
+    size_t o = size_t(sy) * OUT + x;
+    a0 += base[o] * k; a1 += base[o + plane] * k; a2 += base[o + 2 * plane] * k;
+  }
+  constexpr size_t area = size_t(OUT) * OUT;
+  uint8_t* dst = out + size_t(b) * 3 * area + size_t(yo) * OUT + x;
+  dst[0] = (uint8_t)min(max(a0 >> 22, 0), 255);
+  dst[area] = (uint8_t)min(max(a1 >> 22, 0), 255);
+  dst[2 * area] = (uint8_t)min(max(a2 >> 22, 0), 255);
+}
+
+extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* output, const SSResizeInfo* info,
+                                      const SSCoefTables* t, cudaStream_t stream) {
+  constexpr int S = SS_COEF_EDGE, per = (S / 8) * (S / 8) + 2 * (S / 16) * (S / 16);
+  constexpr long long total = (long long)per * SS_BATCH;
+  ss_coef_idct<<<(unsigned)((total + 127) / 128), 128, 0, stream>>>(inputs, info, t->yuv);
+  dim3 block(128), gh((SS_SIZE + 127) / 128, S, SS_BATCH), gv((SS_SIZE + 127) / 128, SS_SIZE, SS_BATCH);
+  ss_coef_hpass<<<gh, block, 0, stream>>>(info, t->yuv, t->idx, t->kk, t->tab, t->inter);
+  ss_coef_vpass<<<gv, block, 0, stream>>>(info, t->inter, t->idx, t->kk, output);
+  return cudaGetLastError();
+}

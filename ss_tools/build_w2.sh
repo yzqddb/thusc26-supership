@@ -16,3 +16,9 @@ g++ -std=c++17 -O3 -march=x86-64 -pthread $DEF -DSS_DECODE_TRIGGER=960 -DSS_MODE
   -o runtime/supership_worker
 ln -sfn ~/supership/data data
 echo built
+# Optional: rebuild the lean engine at MODEL_SIZE with SS_NUM_QUERIES decoder queries.
+if [ -n "${REBUILD_ENGINE:-}" ]; then
+  cp ~/supership/supership/fast_pipeline.py supership/fast_pipeline.py
+  sed -i "s/--batch 8 --size 640/--batch ${MODEL_BATCH:-8} --size ${MODEL_SIZE:-640}/" build_int8_stem_engine.sh
+  rm -f runtime/model_lean.engine; PYTHON_BIN=$HOME/venv/bin/python bash build_int8_stem_engine.sh runtime/model_lean.engine > /tmp/w2_engine.log 2>&1 || tail -20 /tmp/w2_engine.log
+fi

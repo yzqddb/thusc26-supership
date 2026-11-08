@@ -81,5 +81,22 @@ assert old in s, "cleanup line not found"
 s = s.replace(old, new, 1)
 if "#include <unistd.h>" not in s:
     s = "#include <unistd.h>\n" + s
+# Timeline marks (CLOCK_MONOTONIC, comparable with Python's time.monotonic) when SS_MARKS=1.
+s = s.replace("namespace {", r"""namespace {
+static void ss_mark(const char* name) {
+  static const bool on = std::getenv("SS_MARKS") && std::string(std::getenv("SS_MARKS")) == "1";
+  if (!on) return;
+  timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+  std::fprintf(stderr, "MARK %s %.6f\n", name, ts.tv_sec + ts.tv_nsec * 1e-9); std::fflush(stderr);
+}""", 1)
+for old, name in (("  Json request = Json::parse(line);", "request"),
+                  ("  if (pending_slot != -1) writer.submit(engine.collect(pending_slot));\n  pool.stop();", "last_batch_collected"),
+                  ("  int64_t detections = writer.finish();", "writer_finished")):
+    assert old in s, old
+    s = s.replace(old, old + '\n  ss_mark("%s");' % name, 1)
+s = s.replace("  auto started = Clock::now();", '  ss_mark("meta_parsed");\n  auto started = Clock::now();', 1)
+old_b = "    engine.prepare(slot, group, ids);"
+assert old_b in s
+s = s.replace(old_b, '    { char nm[32]; std::snprintf(nm, sizeof nm, "batch%03zu_ready", batch_index); ss_mark(nm); }\n' + old_b, 1)
 open(p, "w").write(s)
 print("patched")

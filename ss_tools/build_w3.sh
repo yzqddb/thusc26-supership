@@ -1,0 +1,31 @@
+#!/bin/bash
+# C++ worker = validated-int8-640 candidate + warm-up/fast exit (patch_w2) + coefficient path (patch_coef).
+set -e
+CUDA_HOME=/usr/local/cuda-12.8
+SRC=${SRC:-$HOME/cands/candidates/validated-int8-640}
+OUTDIR=${OUTDIR:-$HOME/cands/w3}
+T=$HOME/supership/ss_tools
+rm -rf $OUTDIR && cp -a $SRC $OUTDIR
+cd $OUTDIR/runtime
+python3 $T/patch_w2.py && rm -f ss_resize_nvrtc.cpp
+cp $T/w2src/ss_coef.cu $T/w2src/ss_coef.h $T/w2src/ss_coef_host.cpp $T/w2src/ss_coef_extract.c .
+python3 $T/patch_coef.py
+sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
+cd ..
+cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12
+cp $HOME/supership/runtime/lib/libjpeg.so.8.3.2 runtime/lib/libjpeg.so.8
+rm -f runtime/lib/libstdc++.so.6
+DEF="-DSS_MODEL_SIZE=${MODEL_SIZE:-640} -DSS_MODEL_BATCH=${MODEL_BATCH:-8}"
+B=/tmp/w3_build; mkdir -p $B
+$CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_resize_variable.cu -o $B/resize.o
+$CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_coef.cu -o $B/coef_cu.o
+g++ -std=c++17 -O3 $DEF -I runtime -I $CUDA_HOME/include -c runtime/ss_coef_host.cpp -o $B/coef_host.o
+gcc -O2 -I $HOME/supership/runtime/include -c runtime/ss_coef_extract.c -o $B/coef_extract.o
+g++ -std=c++17 -O3 -c runtime/ss_json_chars.cpp -o $B/json.o
+g++ -std=c++17 -O3 -march=x86-64 -pthread $DEF -DSS_DECODE_TRIGGER=960 -DSS_MODEL_WORKERS=${MODEL_WORKERS:-10} \
+  -I runtime -I runtime/tensorrt/include -I $CUDA_HOME/include runtime/supership_cuda_variable.cpp \
+  $B/json.o $B/resize.o $B/coef_cu.o $B/coef_host.o $B/coef_extract.o \
+  -L runtime/lib -l:libnvinfer_lean.so.10 -l:libcudart.so.12 -l:libturbojpeg.so.0 -l:libjpeg.so.8 -ldl \
+  -static-libstdc++ -static-libgcc -Wl,-rpath,'$ORIGIN/lib' -o runtime/supership_worker
+ln -sfn $HOME/supership/data data
+echo built $OUTDIR
