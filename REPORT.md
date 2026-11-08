@@ -68,7 +68,7 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | DALI / torchvision nvJPEG | 不省 CPU 或更慢 | — |
 | CPU/GPU 分担 Huffman（按比例穿插，或由低优先级线程提前解码末尾的 24–80 张） | 慢 3–15 ms | 该虚拟机上额外 CPU 负载会拖慢 GPU 流水线 |
 | GPU Huffman 同步改为紧凑 worklist | 慢约 4 ms | 待重算的段并不稀疏，打乱顺序后访存局部性变差 |
-| batch 16 引擎 | 慢约 8 ms | 流水线启动与收尾更长 |
+| batch 16 / batch 4 引擎 | 慢约 8 ms / 慢约 16 ms | 16：流水线启动与收尾更长；4：TensorRT 效率下降 |
 | Huffman 分组 8 / 24 张（现为 16） | 慢 0.5–3.5 ms | — |
 | TensorRT 10.16（level 3 / level 5） | 持平 / 慢约 1 ms | — |
 | 2:4 结构化稀疏（幅值剪枝，SPARSE_WEIGHTS） | 未微调即无加速 | 层太小，未选用稀疏 kernel |
