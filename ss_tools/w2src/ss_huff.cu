@@ -1,0 +1,379 @@
+// Parallel Huffman decoding of baseline 4:2:0 JPEG scans on the GPU.
+#include "ss_huff.h"
+#include <cstring>
+#include <stdexcept>
+
+namespace {
+
+__constant__ int kZigzag[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+                                12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+                                35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+                                58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+
+// Entropy data is 4-byte aligned per image and zero padded by at least 8 bytes.
+// Image descriptors live in a separate device array; entropy data of image i at raw + i * stride.
+__device__ const SSHuffImage* g_imgs_unused;
+#define IMG(raw, stride, i) (imgs[(i)])
+#define DATA(raw, stride, i) ((raw) + (size_t)(i) * (stride))
+__device__ __forceinline__ int image_of(const SSHuffImage* imgs, int n, int g) {
+  int lo = 0, hi = n - 1;
+  while (lo < hi) { int mid = (lo + hi + 1) >> 1; if (imgs[mid].seg0 <= g) lo = mid; else hi = mid - 1; }
+  return lo;
+}
+
+__device__ __forceinline__ unsigned peek32(const unsigned char* d, long long nbytes, long long p) {
+  (void)nbytes;
+  const unsigned* w = reinterpret_cast<const unsigned*>(d) + (p >> 5);
+  unsigned a = __byte_perm(__ldg(w), 0, 0x0123), b = __byte_perm(__ldg(w + 1), 0, 0x0123);
+  int sh = (int)(p & 31);
+  return sh ? (a << sh) | (b >> (32 - sh)) : a;
+}
+
+struct St { long long p; int blk; int z; };
+
+__device__ __forceinline__ int comp_of(int blk) { return blk < 4 ? 0 : blk - 3; }
+
+// One symbol. Outputs: zz (zig-zag index of a value, -1 if none), s (value bit count), v (raw bits),
+// started (true when this symbol was a DC, i.e. a new block began).
+__device__ __forceinline__ void step(const SSHuffImage& im, const unsigned char* d, long long nbytes, St& st,
+                                     int& zz, int& s, unsigned& v, bool& started) {
+  int c = comp_of(st.blk);
+  const SSHuffTable& t = im.tab[st.z == 0 ? im.dc[c] : im.ac[c]];
+  unsigned look = peek32(d, nbytes, st.p);
+  int len = 16, sym = 0;
+  unsigned short fast = t.lut[look >> 23];
+  if (fast) { len = fast >> 8; sym = fast & 255; }
+  else for (int l = 10; l <= 16; ++l) {
+    int code = (int)(look >> (32 - l));
+    if (t.maxcode[l] >= 0 && code <= t.maxcode[l]) {
+      len = l;
+      int idx = code + t.valoff[l];
+      sym = t.val[idx & 255];
+      break;
+    }
+  }
+  st.p += len;
+  started = st.z == 0;
+  zz = -1; s = 0; v = 0;
+  if (st.z == 0) {
+    s = sym & 15;
+    zz = 0;
+    if (s) v = (len + s <= 32) ? ((look << len) >> (32 - s)) : (peek32(d, nbytes, st.p) >> (32 - s));
+    st.p += s;
+    st.z = 1;
+  } else {
+    int r = sym >> 4;
+    s = sym & 15;
+    if (s) {
+      st.z += r;
+      if (st.z < 64) zz = st.z;
+      v = (len + s <= 32) ? ((look << len) >> (32 - s)) : (peek32(d, nbytes, st.p) >> (32 - s));
+      st.p += s;
+      st.z += 1;
+    } else if (r == 15) {
+      st.z += 16;
+    } else {
+      st.z = 64;
+    }
+  }
+  if (st.z >= 64) {
+    st.z = 0;
+    st.blk = st.blk == 5 ? 0 : st.blk + 1;
+  }
+}
+
+__device__ __forceinline__ int extend(unsigned v, int s) {
+  int x = (int)v;
+  return s == 0 ? 0 : (x < (1 << (s - 1)) ? x - (1 << s) + 1 : x);
+}
+
+__device__ __forceinline__ int4 pack(const St& st) {
+  return make_int4((int)(st.p & 0xffffffff), (int)(st.p >> 32), st.blk, st.z);
+}
+__device__ __forceinline__ St unpack(int4 r) {
+  St st; st.p = ((long long)(unsigned)r.x) | ((long long)r.y << 32); st.blk = r.z; st.z = r.w; return st;
+}
+
+// Speculative / iterative synchronisation: segment g starts from in[g] and decodes until the first
+// symbol starting at or after its end; that state is the start of segment g + 1. Only segments whose
+// start state changed in the previous pass are recomputed.
+__global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total,
+                       const int4* in, int4* out, const unsigned char* dirty_in, unsigned char* dirty_out,
+                       int* flag, int first_pass, int* counts) {
+  int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= total) return;
+  int i = image_of(imgs, n, g);
+  const SSHuffImage& im = IMG(raw, stride, i);
+  int j = g - im.seg0;
+  if (!first_pass && !dirty_in[g]) {
+    if (j != im.nseg - 1) { out[g + 1] = in[g + 1]; dirty_out[g + 1] = 0; }
+    return;
+  }
+  const unsigned char* d = DATA(raw, stride, i);
+  long long nbytes = (im.nbits + 7) >> 3;
+  St st;
+  if (j == 0) { st.p = 0; st.blk = 0; st.z = 0; }
+  else if (first_pass) { st.p = (long long)j * SS_HUFF_SEG_BITS; st.blk = 0; st.z = 0; }
+  else st = unpack(in[g]);
+  bool last = j == im.nseg - 1;
+  long long end = last ? im.nbits : (long long)(j + 1) * SS_HUFF_SEG_BITS;
+  int zz, s; unsigned v; bool started; int nb = 0;
+  while (st.p < end) { step(im, d, nbytes, st, zz, s, v, started); nb += started; }
+  counts[g] = nb;
+  if (last) return;
+  int4 r = pack(st);
+  int4 old = in[g + 1];
+  bool changed = first_pass || r.x != old.x || r.y != old.y || r.z != old.z || r.w != old.w;
+  out[g + 1] = r;
+  dirty_out[g + 1] = changed;
+  if (changed) *flag = 1;
+}
+
+__global__ void k_copy_first(const SSHuffImage* imgs, int n, int4* a, int4* b) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int4 z = make_int4(0, 0, 0, 0);
+  int s0 = imgs[i].seg0;
+  a[s0] = z; b[s0] = z;
+}
+
+// Exclusive scan of counts within each image (one thread block per image).
+__global__ void k_scan(const SSHuffImage* imgs, const int* counts, int* starts) {
+  const SSHuffImage& im = imgs[blockIdx.x];
+  __shared__ int part[1024];
+  int t = threadIdx.x, n = im.nseg, per = (n + 1023) / 1024;
+  int b = t * per, e = min(n, b + per), sum = 0;
+  for (int k = b; k < e; ++k) sum += counts[im.seg0 + k];
+  part[t] = sum;
+  __syncthreads();
+  for (int off = 1; off < 1024; off <<= 1) {
+    int x = t >= off ? part[t - off] : 0;
+    __syncthreads();
+    part[t] += x;
+    __syncthreads();
+  }
+  int run = part[t] - sum;
+  for (int k = b; k < e; ++k) { starts[im.seg0 + k] = run; run += counts[im.seg0 + k]; }
+}
+
+__device__ __forceinline__ short* block_ptr(short* base, const SSHuffImage& im, int bi) {
+  int mcols = im.width / 16, m = bi / 6, j = bi % 6, mr = m / mcols, mc = m % mcols;
+  int yb = im.width / 8;
+  size_t nY = (size_t)(im.width / 8) * (im.height / 8), nC = (size_t)(im.width / 16) * (im.height / 16);
+  short* p = base + 256;
+  if (j < 4) return p + ((size_t)(2 * mr + j / 2) * yb + 2 * mc + (j & 1)) * 64;
+  if (j == 4) return p + (nY + (size_t)mr * mcols + mc) * 64;
+  return p + (nY + nC + (size_t)mr * mcols + mc) * 64;
+}
+
+// Decode again and write coefficients (DC as differences) into zero-initialised payloads.
+__global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total,
+                        const int4* rec, const int* starts, short* out, size_t stride) {
+  int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= total) return;
+  int i = image_of(imgs, n, g);
+  const SSHuffImage& im = imgs[i];
+  int j = g - im.seg0;
+  const unsigned char* d = DATA(raw, rstride, i);
+  long long nbytes = (im.nbits + 7) >> 3;
+  St st = unpack(rec[g]);
+  long long end = j == im.nseg - 1 ? im.nbits : unpack(rec[g + 1]).p;
+  int total_blocks = (im.width / 16) * (im.height / 16) * 6;
+  short* base = out + (size_t)i * stride;
+  int cur = starts[g] - 1;  // most recently started block
+  short* blk = (st.z > 0 && cur >= 0 && cur < total_blocks) ? block_ptr(base, im, cur) : nullptr;
+  int zz, s; unsigned v; bool started;
+  while (st.p < end) {
+    step(im, d, nbytes, st, zz, s, v, started);
+    if (started) { ++cur; blk = cur < total_blocks ? block_ptr(base, im, cur) : nullptr; }
+    if (zz >= 0 && blk) blk[kZigzag[zz]] = (short)extend(v, s);
+  }
+}
+
+// DC prediction: cumulative sum of DC differences per component in decode order.
+__global__ void k_dc(const SSHuffImage* imgs, short* out, size_t stride) {
+  int i = blockIdx.x, comp = blockIdx.y;
+  const SSHuffImage& im = imgs[i];
+  short* base = out + (size_t)i * stride;
+  int nM = (im.width / 16) * (im.height / 16), n = comp == 0 ? 4 * nM : nM;
+  __shared__ int part[1024];
+  int t = threadIdx.x, per = (n + 1023) / 1024, b = t * per, e = min(n, b + per), sum = 0;
+  auto bi_of = [&](int k) { return comp == 0 ? (k / 4) * 6 + (k % 4) : k * 6 + 3 + comp; };
+  for (int k = b; k < e; ++k) sum += block_ptr(base, im, bi_of(k))[0];
+  part[t] = sum;
+  __syncthreads();
+  for (int off = 1; off < 1024; off <<= 1) {
+    int x = t >= off ? part[t - off] : 0;
+    __syncthreads();
+    part[t] += x;
+    __syncthreads();
+  }
+  int run = part[t] - sum;
+  for (int k = b; k < e; ++k) { short* p = block_ptr(base, im, bi_of(k)); run += p[0]; p[0] = (short)run; }
+}
+
+__global__ void k_header(const SSHuffImage* imgs, int n, short* out, size_t stride) {
+  int i = blockIdx.x;
+  if (i >= n) return;
+  const SSHuffImage& imi = imgs[i];
+  short* h = out + (size_t)i * stride;
+  for (int k = threadIdx.x; k < 256; k += blockDim.x) {
+    short v = 0;
+    if (k == 0) v = 0x5343; else if (k == 1) v = (short)imi.width; else if (k == 2) v = (short)imi.height;
+    else if (k >= 64) v = imi.quant[k - 64];
+    h[k] = v;
+  }
+}
+
+}  // namespace
+
+void ss_huff_alloc(SSHuffWork* w, int max_segments) {
+  w->max_segments = max_segments;
+  auto ck = [](cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error("ss_huff_alloc"); };
+  ck(cudaMalloc((void**)&w->rec_a, max_segments * sizeof(int4)));
+  ck(cudaMalloc((void**)&w->rec_b, max_segments * sizeof(int4)));
+  ck(cudaMalloc((void**)&w->dirty_a, max_segments));
+  ck(cudaMalloc((void**)&w->dirty_b, max_segments));
+  ck(cudaMalloc((void**)&w->counts, max_segments * sizeof(int)));
+  ck(cudaMalloc((void**)&w->starts, max_segments * sizeof(int)));
+  ck(cudaMalloc((void**)&w->flag, sizeof(int)));
+  ck(cudaHostAlloc((void**)&w->flag_host, sizeof(int), 0));
+}
+
+void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total, short* out,
+                    size_t ostride, SSHuffWork* w, int passes, cudaStream_t st) {
+  const int T = 128, G = (total + T - 1) / T;
+  cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
+  k_copy_first<<<(n + 127) / 128, 128, 0, st>>>(imgs, n, w->rec_a, w->rec_b);
+  int4 *cur = w->rec_a, *nxt = w->rec_b;
+  unsigned char *dcur = w->dirty_a, *dnxt = w->dirty_b;
+  if (total > 0) {
+    for (int k = 0; k < passes; ++k) {
+      if (k == passes - 1) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
+      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, nxt, dcur, dnxt, w->flag, k == 0, w->counts);
+      int4* t = cur; cur = nxt; nxt = t;
+      unsigned char* dt = dcur; dcur = dnxt; dnxt = dt;
+    }
+  } else {
+    cudaMemsetAsync(w->flag, 0, sizeof(int), st);
+  }
+  cudaMemcpyAsync(w->flag_host, w->flag, sizeof(int), cudaMemcpyDeviceToHost, st);
+  if (total > 0) {
+    k_scan<<<n, 1024, 0, st>>>(imgs, w->counts, w->starts);
+    k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride);
+    k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
+  }
+  k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
+}
+
+// ---------------------------------------------------------------- CPU marker parsing
+static void build_table(const unsigned char* bits, const unsigned char* vals, int nvals, SSHuffTable* t) {
+  int code = 0, k = 0;
+  for (int l = 1; l <= 16; ++l) {
+    int cnt = bits[l - 1];
+    if (cnt) { t->valoff[l] = k - code; t->maxcode[l] = code + cnt - 1; }
+    else { t->valoff[l] = 0; t->maxcode[l] = -1; }
+    k += cnt; code = (code + cnt) << 1;
+  }
+  t->maxcode[0] = t->maxcode[17] = -1;
+  std::memset(t->val, 0, sizeof(t->val));
+  std::memcpy(t->val, vals, nvals > 256 ? 256 : nvals);
+  std::memset(t->lut, 0, sizeof(t->lut));
+  for (int l = 1; l <= 9; ++l) {
+    if (t->maxcode[l] < 0) continue;
+    int first = t->maxcode[l] - bits[l - 1] + 1;
+    for (int code = first; code <= t->maxcode[l]; ++code) {
+      int sym = t->val[(code + t->valoff[l]) & 255];
+      int lo = code << (9 - l), hi = (code + 1) << (9 - l);
+      for (int x = lo; x < hi; ++x) t->lut[x] = (unsigned short)((l << 8) | sym);
+    }
+  }
+}
+
+size_t ss_huff_entropy_bytes(const SSHuffImage* im) {
+  return (((size_t)(im->nbits / 8) + 3) & ~size_t(3)) + 8;
+}
+
+int ss_huff_prepare(const unsigned char* b, size_t n, SSHuffImage* im, unsigned char* ent, size_t cap_total) {
+  if (cap_total < 64) return 1;
+  size_t cap = cap_total - 16;
+  static const int zz[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48,
+                             41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
+                             30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+  if (n < 4 || b[0] != 0xFF || b[1] != 0xD8) return -1;
+  unsigned short qt[4][64]; int have_q[4] = {0, 0, 0, 0};
+  SSHuffTable dc[4], ac[4]; int have_dc[4] = {0}, have_ac[4] = {0};
+  int comp_id[3] = {0}, comp_q[3] = {0}, w = 0, h = 0;
+  size_t i = 2; bool sof = false;
+  while (i + 4 <= n) {
+    if (b[i] != 0xFF) return -1;
+    int m = b[i + 1];
+    if (m == 0xFF) { ++i; continue; }
+    size_t L = (size_t(b[i + 2]) << 8) | b[i + 3];
+    const unsigned char* p = b + i + 4;
+    size_t len = L - 2;
+    if (i + 2 + L > n) return -1;
+    if (m == 0xDB) {
+      size_t k = 0;
+      while (k < len) {
+        int pq = p[k] >> 4, tq = p[k] & 15; ++k;
+        if (pq != 0 || tq > 3) return 1;
+        for (int t = 0; t < 64; ++t) qt[tq][zz[t]] = p[k + t];
+        have_q[tq] = 1; k += 64;
+      }
+    } else if (m == 0xC0) {
+      if (p[0] != 8 || p[5] != 3) return 1;
+      h = (p[1] << 8) | p[2]; w = (p[3] << 8) | p[4];
+      for (int c = 0; c < 3; ++c) {
+        comp_id[c] = p[6 + 3 * c];
+        int hv = p[7 + 3 * c]; comp_q[c] = p[8 + 3 * c];
+        if ((c == 0 && hv != 0x22) || (c > 0 && hv != 0x11)) return 1;
+      }
+      sof = true;
+    } else if (m == 0xC4) {
+      size_t k = 0;
+      while (k < len) {
+        int tc = p[k] >> 4, th = p[k] & 15; ++k;
+        if (th > 3) return 1;
+        int cnt = 0; for (int t = 0; t < 16; ++t) cnt += p[k + t];
+        build_table(p + k, p + k + 16, cnt, tc == 0 ? &dc[th] : &ac[th]);
+        (tc == 0 ? have_dc : have_ac)[th] = 1;
+        k += 16 + cnt;
+      }
+    } else if (m == 0xDD) {
+      if (((p[0] << 8) | p[1]) != 0) return 1;
+    } else if ((m >= 0xC1 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC)) {
+      return 1;  // progressive / arithmetic / other SOF
+    } else if (m == 0xDA) {
+      if (!sof || p[0] != 3 || (w % 16) || (h % 16)) return 1;
+      for (int c = 0; c < 3; ++c) {
+        int id = p[1 + 2 * c], tt = p[2 + 2 * c], td = tt >> 4, ta = tt & 15;
+        if (id != comp_id[c] || td > 1 || ta > 1 || !have_dc[td] || !have_ac[ta] || !have_q[comp_q[c]]) return 1;
+        im->tab[td] = dc[td]; im->dc[c] = td;
+        im->tab[2 + ta] = ac[ta]; im->ac[c] = 2 + ta;
+        for (int t = 0; t < 64; ++t) im->quant[c * 64 + t] = (short)qt[comp_q[c]][t];
+      }
+      size_t ns = p[0];
+      if (p[1 + 2 * ns] != 0 || p[2 + 2 * ns] != 63 || p[3 + 2 * ns] != 0) return 1;
+      // unstuff the entropy-coded segment up to the next marker
+      size_t k = i + 2 + L, o = 0;
+      while (k < n) {
+        const unsigned char* f = (const unsigned char*)std::memchr(b + k, 0xFF, n - k);
+        size_t e = f ? size_t(f - b) : n;
+        if (o + (e - k) + 1 > cap) return 1;
+        std::memcpy(ent + o, b + k, e - k); o += e - k; k = e;
+        if (!f) break;
+        if (k + 1 < n && b[k + 1] == 0x00) { ent[o++] = 0xFF; k += 2; }
+        else if (k + 1 < n && b[k + 1] >= 0xD0 && b[k + 1] <= 0xD7) return 1;  // restart marker
+        else break;
+      }
+      size_t padded = ((o + 3) & ~size_t(3)) + 8;
+      std::memset(ent + o, 0, padded - o);
+      im->width = w; im->height = h; im->nbits = (long long)o * 8; im->byte_off = 0;
+      im->nseg = int((im->nbits + SS_HUFF_SEG_BITS - 1) / SS_HUFF_SEG_BITS); im->seg0 = 0;
+      return 0;
+    }
+    i += 2 + L;
+  }
+  return -1;
+}
