@@ -63,8 +63,10 @@ new = r'''  {
     unsigned n = std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::thread> spin;
     auto until = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(warm));
+    if (const char* g = std::getenv("SS_GPU_WARM"); g && std::string(g) == "1") ss_gpu_warm(warm);
     for (unsigned i = 0; i < n; ++i) spin.emplace_back([until] { while (Clock::now() < until) {} });
     for (auto& t : spin) t.join();
+    if (const char* g = std::getenv("SS_GPU_WARM"); g && std::string(g) == "1") cudaDeviceSynchronize();
   }
   std::printf("THU_RS_READY\n"); std::fflush(stdout);'''
 assert old in s, "READY line not found"
@@ -81,6 +83,7 @@ assert old in s, "cleanup line not found"
 s = s.replace(old, new, 1)
 if "#include <unistd.h>" not in s:
     s = "#include <unistd.h>\n" + s
+s = s.replace("namespace {", 'extern "C" void ss_gpu_warm(double seconds);\nnamespace {', 1)
 # Timeline marks (CLOCK_MONOTONIC, comparable with Python's time.monotonic) when SS_MARKS=1.
 s = s.replace("namespace {", r"""namespace {
 static void ss_mark(const char* name) {

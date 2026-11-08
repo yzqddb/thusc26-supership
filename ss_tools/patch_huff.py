@@ -161,46 +161,62 @@ size_t run_huff(const std::vector<Image>& images, Writer& writer, Engine& engine
     ~Joiner() { { std::lock_guard<std::mutex> l(mu); if (!e) e = std::make_exception_ptr(std::runtime_error("stopped")); cv.notify_all(); }
                 for (auto& x : t) if (x.joinable()) x.join(); } };
   cudaStream_t st = engine.stream();
-  cudaEvent_t copied; cuda_check(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming), "huff event");
+  static cudaStream_t hs = nullptr;  // Huffman stream: decodes chunk c + 1 while chunk c is inferred
+  static cudaEvent_t buf_free[2], decoded[2];
+  if (!hs) {
+    cuda_check(cudaStreamCreateWithFlags(&hs, cudaStreamNonBlocking), "huff stream");
+    for (int b = 0; b < 2; ++b) {
+      cuda_check(cudaEventCreateWithFlags(&buf_free[b], cudaEventDisableTiming), "huff event");
+      cuda_check(cudaEventCreateWithFlags(&decoded[b], cudaEventDisableTiming), "huff event");
+    }
+  }
   size_t processed = 0, batch_index = 0;
   int pending_slot = -1;
+  ImgMeta meta[2][kChunk];
+  int count_of[2] = {0, 0};
+  // Wait for chunk c on the CPU side, copy it and launch its decode on hs (after the inference that
+  // last used its device buffers), verify convergence, and release its host buffer.
+  auto decode_chunk = [&](size_t c) {
+    int b = int(c % 2); HostChunk& h = host[b];
+    int m = int(std::min<size_t>(kChunk, n - c * kChunk));
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&] { return error || h.done >= m; });
+      if (error) std::rethrow_exception(error);
+    }
+    if (c == 0) ss_mark("chunk0_prepared");
+    int total = 0;
+    for (int i = 0; i < m; ++i) { h.desc[i].seg0 = total; total += h.meta[i].eligible ? h.desc[i].nseg : 0; }
+    if (c >= 2) cuda_check(cudaStreamWaitEvent(hs, buf_free[b], 0), "wait buffer");
+    for (int i = 0; i < m; ++i)
+      cuda_check(cudaMemcpyAsync(dev_raw[b] + size_t(i) * SS_RAW_STRIDE, h.slots + size_t(i) * kHostSlot, h.meta[i].bytes,
+                                 cudaMemcpyHostToDevice, hs), "huff copy");
+    cuda_check(cudaMemcpyAsync(dev_desc[b], h.desc, m * sizeof(SSHuffImage), cudaMemcpyHostToDevice, hs), "desc copy");
+    ss_huff_launch(dev_desc[b], dev_raw[b], SS_RAW_STRIDE, m, total, reinterpret_cast<short*>(dev_coef[b]),
+                   SS_RAW_STRIDE / 2, &work, 40, hs);
+    cuda_check(cudaStreamSynchronize(hs), "huff decode");
+    if (*work.flag_host) {  // not converged within 40 passes: run again with more passes
+      ss_huff_launch(dev_desc[b], dev_raw[b], SS_RAW_STRIDE, m, total, reinterpret_cast<short*>(dev_coef[b]),
+                     SS_RAW_STRIDE / 2, &work, 256, hs);
+      cuda_check(cudaStreamSynchronize(hs), "huff decode retry");
+      if (*work.flag_host) throw std::runtime_error("GPU Huffman decoding did not converge");
+    }
+    cuda_check(cudaEventRecord(decoded[b], hs), "record decoded");
+    std::copy(h.meta, h.meta + m, meta[b]); count_of[b] = m;
+    std::lock_guard<std::mutex> lock(mu); released = c + 1; h.done = 0; cv.notify_all();
+  };
   {
     Joiner joiner{threads, mu, cv, error};
+    decode_chunk(0);
     for (size_t c = 0; c < nchunks; ++c) {
-      int b = int(c % 2); HostChunk& h = host[b];
-      int m = int(std::min<size_t>(kChunk, n - c * kChunk));
-      {
-        std::unique_lock<std::mutex> lock(mu);
-        cv.wait(lock, [&] { return error || h.done >= m; });
-        if (error) std::rethrow_exception(error);
-      }
-      if (c == 0) ss_mark("chunk0_prepared");
-      int total = 0;
-      for (int i = 0; i < m; ++i) { h.desc[i].seg0 = total; total += h.meta[i].eligible ? h.desc[i].nseg : 0; }
-      for (int i = 0; i < m; ++i)
-        cuda_check(cudaMemcpyAsync(dev_raw[b] + size_t(i) * SS_RAW_STRIDE, h.slots + size_t(i) * kHostSlot, h.meta[i].bytes,
-                                   cudaMemcpyHostToDevice, st), "huff copy");
-      cuda_check(cudaMemcpyAsync(dev_desc[b], h.desc, m * sizeof(SSHuffImage), cudaMemcpyHostToDevice, st), "desc copy");
-      cuda_check(cudaEventRecord(copied, st), "record copy");
-      ss_huff_launch(dev_desc[b], dev_raw[b], SS_RAW_STRIDE, m, total, reinterpret_cast<short*>(dev_coef[b]),
-                     SS_RAW_STRIDE / 2, &work, 40, st);
-      cuda_check(cudaStreamSynchronize(st), "huff decode");
-      if (*work.flag_host) {  // not converged within 40 passes: run again with more passes
-        ss_huff_launch(dev_desc[b], dev_raw[b], SS_RAW_STRIDE, m, total, reinterpret_cast<short*>(dev_coef[b]),
-                       SS_RAW_STRIDE / 2, &work, 256, st);
-        cuda_check(cudaStreamSynchronize(st), "huff decode retry");
-        if (*work.flag_host) throw std::runtime_error("GPU Huffman decoding did not converge");
-      }
-      ImgMeta meta[kChunk]; std::copy(h.meta, h.meta + m, meta);
-      {
-        std::lock_guard<std::mutex> lock(mu); released = c + 1; h.done = 0; cv.notify_all();
-      }
+      int b = int(c % 2), m = count_of[b];
+      cuda_check(cudaStreamWaitEvent(st, decoded[b], 0), "wait decoded");
       for (int k = 0; k * kBatch < m; ++k) {
         int count = std::min(kBatch, m - k * kBatch);
         int slot = int(batch_index % 2);
         std::vector<int64_t> ids; ids.reserve(count);
         for (int j = 0; j < count; ++j) {
-          const ImgMeta& im = meta[k * kBatch + j];
+          const ImgMeta& im = meta[b][k * kBatch + j];
           engine.set_size(slot, j, im.width, im.height);
           DecodedInfo di{im.width, im.height, im.eligible ? SS_COEF_EDGE : kSize, im.eligible ? SS_COEF_EDGE : kSize,
                          im.eligible ? 2 : 1};
@@ -212,12 +228,14 @@ size_t run_huff(const std::vector<Image>& images, Writer& writer, Engine& engine
         if (pending_slot != -1) writer.submit(engine.collect(pending_slot));
         engine.launch(slot);
         pending_slot = slot; processed += count; ++batch_index;
+        // after the first batch of this chunk is queued, decode the next chunk concurrently
+        if (k == 0 && c + 1 < nchunks) decode_chunk(c + 1);
       }
+      cuda_check(cudaEventRecord(buf_free[b], st), "record buffer free");
     }
     if (pending_slot != -1) writer.submit(engine.collect(pending_slot));
     { std::lock_guard<std::mutex> l(mu); if (!error) error = std::make_exception_ptr(std::runtime_error("done")); cv.notify_all(); }
   }
-  cudaEventDestroy(copied);
   return processed;
 }
 '''

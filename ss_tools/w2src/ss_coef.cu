@@ -140,3 +140,21 @@ extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* out
   ss_coef_vpass<<<gv, block, 0, stream>>>(info, t->inter, t->idx, t->kk, output);
   return cudaGetLastError();
 }
+
+// GPU warm-up (init only, synthetic): spin every SM for `cycles` clock cycles so the GPU leaves its
+// idle clock state before the timed window starts.
+__global__ void ss_gpu_spin(long long cycles, int* sink) {
+  long long start = clock64();
+  int acc = threadIdx.x;
+  while (clock64() - start < cycles) acc = acc * 1664525 + 1013904223;
+  if (acc == 0x7fffffff) *sink = acc;
+}
+extern "C" void ss_gpu_warm(double seconds) {
+  int* sink = nullptr;
+  cudaMalloc((void**)&sink, sizeof(int));
+  int clock_khz = 0, sms = 0;
+  cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, 0);
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
+  long long cycles = (long long)(seconds * clock_khz * 1000.0);
+  ss_gpu_spin<<<sms * 4, 256>>>(cycles, sink);
+}
