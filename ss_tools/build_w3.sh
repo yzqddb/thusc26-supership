@@ -12,6 +12,8 @@ cp $T/w2src/ss_coef.cu $T/w2src/ss_coef.h $T/w2src/ss_coef_host.cpp $T/w2src/ss_
 python3 $T/patch_coef.py
 cp $T/w2src/ss_huff.cu $T/w2src/ss_huff.h .
 python3 $T/patch_huff.py
+python3 $T/patch_overlap.py
+python3 $T/patch_writer.py
 cd ..
 cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12
 cp $HOME/supership/runtime/lib/libjpeg.so.8.3.2 runtime/lib/libjpeg.so.8
