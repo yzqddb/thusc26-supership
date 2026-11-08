@@ -31,6 +31,15 @@ __device__ __forceinline__ unsigned peek32(const unsigned char* d, long long nby
 
 struct St { long long p; int blk; int z; };
 
+__device__ __forceinline__ int4 volatile_load(const int4* p) {
+  const volatile int* q = reinterpret_cast<const volatile int*>(p);
+  return make_int4(q[0], q[1], q[2], q[3]);
+}
+__device__ __forceinline__ void volatile_store(int4* p, int4 v) {
+  volatile int* q = reinterpret_cast<volatile int*>(p);
+  q[0] = v.x; q[1] = v.y; q[2] = v.z; q[3] = v.w;
+}
+
 __device__ __forceinline__ int comp_of(int blk) { return blk < 4 ? 0 : blk - 3; }
 
 // One symbol. Outputs: zz (zig-zag index of a value, -1 if none), s (value bit count), v (raw bits),
@@ -94,27 +103,27 @@ __device__ __forceinline__ St unpack(int4 r) {
   St st; st.p = ((long long)(unsigned)r.x) | ((long long)r.y << 32); st.blk = r.z; st.z = r.w; return st;
 }
 
-// Speculative / iterative synchronisation: segment g starts from in[g] and decodes until the first
-// symbol starting at or after its end; that state is the start of segment g + 1. Only segments whose
-// start state changed in the previous pass are recomputed.
+// Iterative synchronisation, in place: segment g starts from rec[g] and decodes until the first
+// symbol starting at or after its end, which becomes rec[g + 1]. Only segments whose start state
+// changed are recomputed. Reads may race with the neighbour's update in the same pass; a pass in
+// which no state changes is a fixed point, which is what the host checks for.
 __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total,
-                       const int4* in, int4* out, const unsigned char* dirty_in, unsigned char* dirty_out,
-                       int* flag, int first_pass, int* counts) {
+                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts) {
   int g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= total) return;
-  int i = image_of(imgs, n, g);
-  const SSHuffImage& im = IMG(raw, stride, i);
-  int j = g - im.seg0;
-  if (!first_pass && !dirty_in[g]) {
-    if (j != im.nseg - 1) { out[g + 1] = in[g + 1]; dirty_out[g + 1] = 0; }
-    return;
+  if (!first_pass) {
+    if (!dirty[g]) return;
+    dirty[g] = 0;
   }
+  int i = image_of(imgs, n, g);
+  const SSHuffImage& im = imgs[i];
+  int j = g - im.seg0;
   const unsigned char* d = DATA(raw, stride, i);
   long long nbytes = (im.nbits + 7) >> 3;
   St st;
   if (j == 0) { st.p = 0; st.blk = 0; st.z = 0; }
   else if (first_pass) { st.p = (long long)j * SS_HUFF_SEG_BITS; st.blk = 0; st.z = 0; }
-  else st = unpack(in[g]);
+  else st = unpack(volatile_load(rec + g));
   bool last = j == im.nseg - 1;
   long long end = last ? im.nbits : (long long)(j + 1) * SS_HUFF_SEG_BITS;
   int zz, s; unsigned v; bool started; int nb = 0;
@@ -122,11 +131,12 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
   counts[g] = nb;
   if (last) return;
   int4 r = pack(st);
-  int4 old = in[g + 1];
-  bool changed = first_pass || r.x != old.x || r.y != old.y || r.z != old.z || r.w != old.w;
-  out[g + 1] = r;
-  dirty_out[g + 1] = changed;
-  if (changed) *flag = 1;
+  int4 old = volatile_load(rec + g + 1);
+  if (first_pass || r.x != old.x || r.y != old.y || r.z != old.z || r.w != old.w) {
+    volatile_store(rec + g + 1, r);
+    dirty[g + 1] = 1;
+    *flag = 1;
+  }
 }
 
 __global__ void k_copy_first(const SSHuffImage* imgs, int n, int4* a, int4* b) {
@@ -245,14 +255,11 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
   const int T = 128, G = (total + T - 1) / T;
   cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
   k_copy_first<<<(n + 127) / 128, 128, 0, st>>>(imgs, n, w->rec_a, w->rec_b);
-  int4 *cur = w->rec_a, *nxt = w->rec_b;
-  unsigned char *dcur = w->dirty_a, *dnxt = w->dirty_b;
+  int4* cur = w->rec_a;
   if (total > 0) {
     for (int k = 0; k < passes; ++k) {
       if (k == passes - 1) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
-      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, nxt, dcur, dnxt, w->flag, k == 0, w->counts);
-      int4* t = cur; cur = nxt; nxt = t;
-      unsigned char* dt = dcur; dcur = dnxt; dnxt = dt;
+      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts);
     }
   } else {
     cudaMemsetAsync(w->flag, 0, sizeof(int), st);
