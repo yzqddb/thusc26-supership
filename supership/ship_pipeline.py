@@ -23,7 +23,7 @@ import time
 
 import numpy as np
 
-NET = 640
+NET = int(os.environ.get("SS_NET", "640"))  # network input edge
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -98,6 +98,28 @@ def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_s
     buf = np.frombuffer(region, dtype=np.uint8)
     base_ptr = ctypes.addressof(ctypes.c_char.from_buffer(region))
     rf = os.fdopen(task_r, "rb", buffering=0)
+    spin = [False]
+
+    class _SpinReader:
+        """Blocking reads, or busy polling (sched_yield) after a kind-4 command, so the core stays
+        active while the worker waits: an idle vCPU needs milliseconds to wake up and ramp up."""
+
+        def read(self, n):
+            if not spin[0]:
+                return rf.read(n)
+            out = b""
+            while len(out) < n:
+                try:
+                    chunk = os.read(task_r, n - len(out))
+                except BlockingIOError:
+                    os.sched_yield()
+                    continue
+                if not chunk:
+                    return out
+                out += chunk
+            return out
+
+    reader = _SpinReader()
     paths = None
     rec = struct.Struct("<iiiii")  # index, slot, width, height, edge (0 = already 640)
     W, H, S = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
@@ -125,23 +147,49 @@ def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_s
         finally:
             os.close(fd)
 
+    wstats = os.environ.get("SS_WSTATS") == "1"
+    busy = 0.0
+    nimg = 0
+    t_first = None
     while True:
-        head = rf.read(8)
+        t_wait = time.perf_counter()
+        head = reader.read(8)
         if len(head) < 8:
             os._exit(0)
+        if t_first is None and paths is not None:
+            t_first = t_wait
         kind, n = struct.unpack("<ii", head)
         payload = b""
         while len(payload) < n:
-            chunk = rf.read(n - len(payload))
+            chunk = reader.read(n - len(payload))
             if not chunk:
                 os._exit(0)
             payload += chunk
         if kind == 0:  # path list
             paths = payload.decode("utf-8").split("\n")
             continue
+        if kind == 4:  # switch to busy polling (sent right before READY)
+            os.set_blocking(task_r, False)
+            spin[0] = True
+            continue
+        if kind == 3:  # warm-up on a synthetic JPEG generated during init
+            blob = np.frombuffer(payload, dtype=np.uint8)
+            scratch_ptr = scratch.ctypes.data
+            for _ in range(int(os.environ.get("SS_WARM_DECODES", "12"))):
+                dec.ss_header(blob.ctypes.data, blob.size, ctypes.byref(W), ctypes.byref(H), ctypes.byref(S))
+                dec.ss_decode_yuv(blob.ctypes.data, blob.size, scratch_ptr, scratch.nbytes,
+                                  ctypes.byref(OW), ctypes.byref(OH), ctypes.byref(S))
+                dec.ss_decode_coef(blob.ctypes.data, blob.size, scratch_ptr, scratch.nbytes,
+                                   ctypes.byref(OW), ctypes.byref(OH))
+                dec.ss_decode_rgb(blob.ctypes.data, blob.size, 1, 1, scratch_ptr, scratch.nbytes,
+                                  ctypes.byref(OW), ctypes.byref(OH))
+            buf[:] = buf  # touch the whole shared ring
+            os.write(result_w, b"W")
+            continue
         if kind == 2:
             os._exit(0)
         items = np.frombuffer(payload, dtype=np.int32).reshape(-1, 2)
+        t_busy = time.perf_counter()
         out = []
         for index, slot in items:
             index = int(index)
@@ -190,6 +238,11 @@ def _worker_main(wid, region, slot_bytes, task_r, result_w, engine_sizes, half_s
             buf[off: off + NET * NET * 3] = small.reshape(-1)
             out.append(rec.pack(index, slot, w, h, 0))
         os.write(result_w, b"".join(out))
+        if wstats:
+            busy += time.perf_counter() - t_busy
+            nimg += len(items)
+            with open("/dev/shm/wstats_%d" % os.getpid(), "w") as fh:
+                fh.write("%d %.6f %.6f\n" % (nimg, busy, time.perf_counter() - (t_first or t_busy)))
 
 
 class DecodePool:
@@ -226,6 +279,17 @@ class DecodePool:
         while mv:
             n = os.write(self.task_w[wid], mv)
             mv = mv[n:]
+
+    def warmup(self, blob):
+        for w in range(self.workers):
+            self.send(w, 3, blob)
+        got = 0
+        while got < self.workers:
+            got += len(os.read(self.result_r, self.workers))
+
+    def start_spinning(self):
+        for w in range(self.workers):
+            self.send(w, 4, b"")
 
     def kill(self):
         for pid in self.pids:
@@ -277,8 +341,8 @@ class ShipDetector:
         self.keep = keep
         self.threshold = float(threshold)
         self.engine_paths = dict(engines)
-        if 640 not in self.engine_paths:
-            raise ValueError("a 640 engine is required for the fallback path")
+        if NET not in self.engine_paths:
+            raise ValueError("a %d engine is required for the fallback path" % NET)
         self.pre_sizes = sorted(set(int(x) for x in pre_sizes))
         self.pre_keys = (set(self.pre_sizes) | set(YUV + x for x in self.pre_sizes)
                          | set(COEF + x for x in self.pre_sizes))
@@ -288,19 +352,31 @@ class ShipDetector:
         for e in self.engine_paths:
             if e >= YUV:
                 need.append((e - YUV) ** 2 * 3 // 2)
-            elif e != 640:
+            elif e != NET:
                 need.append(e * e * 3)
         for x in self.pre_sizes:
             need.append(coef_bytes(x) if pre_coef else (x * x * 3 // 2 if pre_yuv else x * x * 3))
         self.slot_bytes = (max(need) + 4095) // 4096 * 4096
         self.nslots = int(os.environ.get("SS_SLOTS", "0")) or slots or batch * 2 + 8
-        big = [e for e in self.engine_paths if e != 640]
+        big = [e for e in self.engine_paths if e != NET]
         big += list(self.pre_sizes) + ([YUV + x for x in self.pre_sizes] if (pre_yuv or pre_coef) else [])
         big += [COEF + x for x in self.pre_sizes] if pre_coef else []
         half = [h for h in half_sizes if h // 2 in self.engine_paths]
         # Fork before CUDA exists in this process.
         self.pool = DecodePool(workers, self.nslots, self.slot_bytes, big, half)
         self.formatter = Formatter()
+        try:
+            import io
+            from PIL import Image
+
+            rng = np.random.default_rng(0)
+            base = rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)
+            img = Image.fromarray(base).resize((1024, 1024), Image.BILINEAR)
+            bio = io.BytesIO()
+            img.save(bio, format="JPEG", quality=95, subsampling=2)
+            self.pool.warmup(bio.getvalue())
+        except Exception as exc:  # warm-up is an optimisation only
+            log("decode warm-up skipped: %s" % exc)
 
         import torch
         from supership.trt_engine import TrtRunner
@@ -329,18 +405,18 @@ class ShipDetector:
                 r.tensors["sizes"].fill_(1024.0)
                 r.capture()
                 r.free_event = None  # compute that last read this context's inputs
-        self.topk = self.runners[640][0].tensors["scores"].shape[1]
+        self.topk = self.runners[NET][0].tensors["scores"].shape[1]
         self.pre = None
         if self.pre_sizes:
             from supership.gpu_pre import GpuPre
 
-            self.pre = GpuPre(self.pre_sizes, batch, device=device)
+            self.pre = GpuPre(self.pre_sizes, batch, out=NET, device=device)
             smax = max(self.pre_sizes)
-            for r in self.runners[640]:
+            for r in self.runners[NET]:
                 r.stage = torch.empty((batch, max(smax * smax * 3, coef_bytes(smax))), dtype=torch.uint8,
                                       device=self.device)
             # warm the kernels up
-            r0 = self.runners[640][0]
+            r0 = self.runners[NET][0]
             for x in self.pre_sizes:
                 self.pre.run("rgb", r0.stage, x, batch, r0.tensors["images"], self.stream.cuda_stream)
                 self.pre.run("yuv", r0.stage, x, batch, r0.tensors["images"], self.stream.cuda_stream)
@@ -383,6 +459,10 @@ class ShipDetector:
         torch = self.torch
         t0 = time.perf_counter()
         _mark("run_start")
+        import resource
+
+        _ru = resource.getrusage(resource.RUSAGE_SELF)
+        self._ru0 = (_ru.ru_utime, _ru.ru_stime)
         with open(meta_file, "rb") as fh:
             meta = json.loads(fh.read())
         images = meta["images"]
@@ -393,6 +473,7 @@ class ShipDetector:
         W = self.pool.workers
         for w in range(W):
             self.pool.send(w, 0, blob)
+        _mark("paths_sent")
 
         out_fd = os.open(output_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
         os.write(out_fd, b"[")
@@ -477,7 +558,7 @@ class ShipDetector:
             if edge in self.pre_keys:
                 pre_kind = "coef" if edge >= COEF else ("yuv" if edge >= YUV else "rgb")
                 src_edge = edge % YUV if edge < COEF else edge - COEF
-                gkey = 640
+                gkey = NET
             else:
                 gkey = edge
             group = self.runners[gkey]
@@ -514,7 +595,7 @@ class ShipDetector:
                     src = self.ring[slot * self.slot_bytes: slot * self.slot_bytes + per]
                     flat[j, :per].copy_(src, non_blocking=True)
                 r.tensors["sizes"].copy_(sz, non_blocking=True)
-                cev = torch.cuda.Event()
+                cev = torch.cuda.Event(blocking=True)
                 cev.record(self.copy_stream)
             copy_done.append((cev, [it[1] for it in items]))
             self.stream.wait_event(cev)
@@ -524,14 +605,14 @@ class ShipDetector:
                     src_view = r.stage.view(torch.int16)[:, : per // 2]
                 self.pre.run(pre_kind, src_view, src_edge, nimg, r.tensors["images"], self.stream.cuda_stream)
             r.launch()
-            fev = torch.cuda.Event()
+            fev = torch.cuda.Event(blocking=True)
             fev.record(self.stream)
             r.free_event = fev
             with torch.cuda.stream(self.stream):
                 h["labels"].copy_(r.tensors["labels"], non_blocking=True)
                 h["boxes"].copy_(r.tensors["boxes"], non_blocking=True)
                 h["scores"].copy_(r.tensors["scores"], non_blocking=True)
-                ev = torch.cuda.Event()
+                ev = torch.cuda.Event(blocking=True)
                 ev.record(self.stream)
             bids = ids[[it[0] for it in items]]
             wq.put((ev, k, nimg, bids))
@@ -555,7 +636,11 @@ class ShipDetector:
             leftover = data[m * rec.size:]
             for j in range(m):
                 index, slot, w, hh, edge = rec.unpack_from(data, j * rec.size)
-                key = edge if edge else 640
+                if received == 0:
+                    _mark("first_decoded")
+                if received == n - 1:
+                    _mark("all_decoded")
+                key = edge if edge else NET
                 lst = pending.setdefault(key, [])
                 lst.append((index, slot, w, hh))
                 received += 1
@@ -569,6 +654,7 @@ class ShipDetector:
                         launch(key, lst)
                         done += len(lst)
                 pending = {}
+                _mark("last_launch")
         t_loop = time.perf_counter()
         _mark("loop_done")
         # Workers are no longer needed: stop them while the GPU drains.
@@ -576,6 +662,12 @@ class ShipDetector:
         _mark("workers_killed")
         wq.put(None)
         wt.join()
+        _mark("writer_done")
+        if os.environ.get("SS_WSTATS") == "1":
+            import resource
+
+            ru = resource.getrusage(resource.RUSAGE_SELF)
+            sys.stderr.write("MAINCPU user %.3f sys %.3f\n" % (ru.ru_utime - self._ru0[0], ru.ru_stime - self._ru0[1]))
         if state["error"] is not None:
             raise state["error"]
         os.write(out_fd, b"]")

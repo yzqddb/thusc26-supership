@@ -215,17 +215,22 @@ def main():
     p.add_argument("--opset", type=int, default=17)
     p.add_argument("--out", required=True)
     p.add_argument("--nchw", action="store_true", help="NCHW input instead of NHWC")
+    p.add_argument("--net-size", type=int, default=640, help="network input edge (eval_spatial_size)")
+    p.add_argument("--queries", type=int, default=0, help="decoder queries selected from the encoder (default 300)")
     p.add_argument("--topk", type=int, default=300)
     p.add_argument("--check-jpeg", default="", help="directory of JPEGs for the YUV emulation check")
     p.add_argument("--check-count", type=int, default=20)
     p.add_argument("--check", action="store_true", help="compare the PIL emulation against PIL")
     args = p.parse_args()
 
-    if args.resize == "none" and args.in_size != 640:
-        raise SystemExit("--resize none needs --in-size 640")
+    if args.resize == "none" and args.in_size != args.net_size:
+        raise SystemExit("--resize none needs --in-size == --net-size")
 
-    model, post = build(args.config, args.weights)
-    fused = Fused(model, post, args.in_size, args.resize, nhwc=not args.nchw, topk=args.topk).eval()
+    if args.queries:
+        os.environ["SS_NUM_QUERIES"] = str(args.queries)
+    model, post = build(args.config, args.weights, net_size=args.net_size)
+    fused = Fused(model, post, args.in_size, args.resize, net_size=args.net_size, nhwc=not args.nchw,
+                  topk=args.topk).eval()
 
     if args.check and args.resize == "yuvpil" and args.check_jpeg:
         sys.path.insert(0, os.path.join(os.getcwd(), "supership"))

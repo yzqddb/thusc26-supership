@@ -644,6 +644,10 @@ def build_runtime_fast(config_path, weights_path, device, size=None):
         # The anchor generator and the encoder's positional embeddings are sized
         # from ``eval_spatial_size``; changing the input edge requires both.
         cfg.yaml_cfg["eval_spatial_size"] = [int(size), int(size)]
+    if os.environ.get("SS_NUM_QUERIES"):
+        # Queries are selected from the encoder top-k (learn_query_content=False), so the
+        # count is an inference-time choice; the weights do not depend on it.
+        cfg.yaml_cfg.setdefault("DFINETransformer", {})["num_queries"] = int(os.environ["SS_NUM_QUERIES"])
 
     model = cfg.model.to(device)
     state = torch.load(weights_path, map_location="cpu")

@@ -17,6 +17,8 @@ p.wait(); t_exit = time.monotonic()
 while live_group_members(p.pid): time.sleep(0.001)
 t_grp = time.monotonic()
 for line in err.splitlines():
+    if line.startswith("MAINCPU"):
+        print(line)
     if line.startswith("MARK "):
         _, name, t = line.split()
         print("%-14s %+.4f" % (name, float(t) - t0))

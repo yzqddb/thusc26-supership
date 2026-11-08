@@ -102,7 +102,13 @@ def build_engine(onnx_path, engine_path, fp16=True, int8=False, level=3, workspa
         config.set_flag(trt.BuilderFlag.FP16)
     has_qdq = any(network.get_layer(i).type == trt.LayerType.QUANTIZE for i in range(network.num_layers))
     if has_qdq:
-        config.set_flag(trt.BuilderFlag.INT8)  # explicit quantization: scales come from Q/DQ
+        # explicit quantization: scales come from Q/DQ; pick the flag from the quantized type
+        qtypes = {network.get_layer(i).get_output(0).dtype for i in range(network.num_layers)
+                  if network.get_layer(i).type == trt.LayerType.QUANTIZE}
+        if hasattr(trt, "fp8") and trt.fp8 in qtypes:
+            config.set_flag(trt.BuilderFlag.FP8)
+        else:
+            config.set_flag(trt.BuilderFlag.INT8)
     elif int8:
         config.set_flag(trt.BuilderFlag.INT8)
         shape = network.get_input(0).shape

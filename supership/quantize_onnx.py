@@ -34,6 +34,8 @@ def main():
     p.add_argument("--calib-dir", default="data/SuperShip/train/images")
     p.add_argument("--count", type=int, default=256)
     p.add_argument("--method", default="entropy", choices=("entropy", "max"))
+    p.add_argument("--mode", default="int8", choices=("int8", "fp8"))
+    p.add_argument("--eps", default="cuda:0,cpu")
     p.add_argument("--exclude", default="", help="comma separated node name regexes left unquantized")
     p.add_argument("--op-types", default="", help="comma separated op types to quantize (default modelopt set)")
     args = p.parse_args()
@@ -48,9 +50,9 @@ def main():
     print("calibration: %d images at %d, batch %d" % (len(data["images"]), edge, batch), flush=True)
     kwargs = dict(
         onnx_path=args.onnx,
-        quantize_mode="int8",
+        quantize_mode=args.mode,
         calibration_data=data,
-        calibration_method=args.method,
+        calibration_method=args.method if args.mode == "int8" else "max",
         output_path=args.out,
         high_precision_dtype=os.environ.get("SS_HP_DTYPE", "fp32"),
     )
@@ -59,7 +61,7 @@ def main():
     if args.op_types:
         kwargs["op_types_to_quantize"] = [x for x in args.op_types.split(",") if x]
     try:
-        quantize(calibration_eps=["cuda:0", "cpu"], **kwargs)
+        quantize(calibration_eps=args.eps.split(","), **kwargs)
     except TypeError:
         quantize(**kwargs)
     print("wrote %s" % args.out, flush=True)

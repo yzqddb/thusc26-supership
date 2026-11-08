@@ -38,6 +38,9 @@ done
 export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SS_TURBOJPEG_LIB="$ROOT/runtime/lib/libturbojpeg.so.0"
 export PYTHONNOUSERSITE=1
+# One hardware work queue per context: far fewer driver objects to tear down at exit
+# (exit of a CUDA process on the eval VM: ~0.115 s -> ~0.07 s); the pipeline uses one compute stream.
+export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 
 if [ "${SUBMISSION_BASELINE:-0}" = "1" ]; then
   exec "$PYTHON_BIN" supership/generate_submission.py --worker \
@@ -47,4 +50,4 @@ fi
 
 exec "$PYTHON_BIN" supership/generate_submission_ship.py --worker \
   --batch-size "${BATCH_SIZE:-16}" --workers "${WORKERS:-9}" \
-  --edges 640 --pre-edges "${PRE_EDGES:-1024,930}" --pre-coef "$@"
+  --edges 640 --pre-edges "${PRE_EDGES:-1024,930}" ${DECODE_MODE:---pre-yuv} "$@"

@@ -15,6 +15,7 @@ import sys
 sys.path.insert(0, os.getcwd())
 
 READY_MARKER = "THU_RS_READY"
+NET = int(os.environ.get("SS_NET", "640"))
 _MARKS = os.environ.get("SS_MARKS") == "1"
 
 
@@ -40,8 +41,9 @@ def ensure_onnx(path, edge, batch, topk):
     if edge >= 20000:
         resize, edge = "yuvpil", edge - 20000
     else:
-        resize = "none" if edge == 640 else ("bilinear" if edge < 640 else "pil")
+        resize = "none" if edge == NET else ("bilinear" if edge < NET else "pil")
     cmd = [sys.executable, "supership/export_fused.py", "--resize", resize, "--in-size", str(edge),
+           "--net-size", str(NET), "--queries", os.environ.get("SS_NUM_QUERIES", "0"),
            "--batch", str(batch), "--topk", str(topk), "--out", path]
     subprocess.run(cmd, check=True, stdout=sys.stderr)
     return path
@@ -103,12 +105,14 @@ def parse_args():
 def main():
     args = parse_args()
     half = [int(e) for e in args.half_edges.split(",") if e]
-    edges = [640] + [int(e) for e in args.edges.split(",") if e and int(e) != 640]
+    edges = [NET] + [int(e) for e in args.edges.split(",") if e and int(e) not in (640, NET)]
     edges += [h // 2 for h in half if h // 2 not in edges]
     edges += [20000 + int(e) for e in args.yuv_edges.split(",") if e]
     engines = {}
     for edge in edges:
-        onnx = os.path.join(args.runtime_dir, "ship_e%d_b%d_k%d.onnx" % (edge, args.batch_size, args.topk))
+        tag = "" if (NET == 640 and not os.environ.get("SS_NUM_QUERIES")) else "_n%d_q%s" % (
+            NET, os.environ.get("SS_NUM_QUERIES", "300"))
+        onnx = os.path.join(args.runtime_dir, "ship_e%d_b%d_k%d%s.onnx" % (edge, args.batch_size, args.topk, tag))
         ensure_onnx(onnx, edge, args.batch_size, args.topk)
         engines[edge] = onnx
     # Engine building needs CUDA in this process, and the decode pool must be
@@ -130,8 +134,34 @@ def main():
                        pre_sizes=[int(e) for e in args.pre_edges.split(",") if e], pre_yuv=args.pre_yuv, pre_coef=args.pre_coef)
 
     if args.worker:
+        spin = os.environ.get("SS_SPIN", "1") == "1"
+        if spin:
+            det.pool.start_spinning()
+            # CPU warm-up (untimed, no evaluation data): keep every core busy for a moment so the
+            # VM's vCPUs are awake and at full speed when the request arrives.
+            import time as _time
+
+            end = _time.perf_counter() + float(os.environ.get("SS_SPIN_WARM", "0.6"))
+            while _time.perf_counter() < end:
+                pass
         print(READY_MARKER, flush=True)
-        line = sys.stdin.readline()
+        if spin:
+            # Busy-poll stdin (sched_yield between polls) so this core is active when the request lands.
+            fd = sys.stdin.fileno()
+            os.set_blocking(fd, False)
+            buf = b""
+            while not buf.endswith(b"\n"):
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    os.sched_yield()
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.decode("utf-8")
+        else:
+            line = sys.stdin.readline()
         mark("request")
         if not line:
             raise RuntimeError("stdin closed before an inference request was received")
