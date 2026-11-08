@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cuda_runtime_api.h>
 
+#ifndef SS_HUFF_SEG_BITS
 #define SS_HUFF_SEG_BITS 1024
+#endif
 
 struct SSHuffTable {
   int maxcode[18];   // index = code length 1..16, -1 when no code of that length

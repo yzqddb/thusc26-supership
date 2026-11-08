@@ -58,7 +58,10 @@ namespace huffpipe {
 #define SS_HUFF_CHUNK 40
 #endif
 constexpr int kChunk = SS_HUFF_CHUNK;
-constexpr size_t kHostSlot = SS_COEF_BYTES + 4096;  // entropy data, CPU coefficients or CHW fallback pixels
+#ifndef SS_HUFF_HOST_SLOT
+#define SS_HUFF_HOST_SLOT 1310720  // entropy data or CHW fallback pixels; SS_CPU_FRAC needs SS_COEF_BYTES + 4096
+#endif
+constexpr size_t kHostSlot = SS_HUFF_HOST_SLOT;
 struct ImgMeta { int width = 0, height = 0, eligible = 0; size_t bytes = 0; };  // eligible: 1 GPU, 2 CPU coefficients
 struct HostChunk {
   unsigned char* slots = nullptr;  // pinned, kChunk * kHostSlot
@@ -133,7 +136,7 @@ size_t run_huff(const std::vector<Image>& images, Writer& writer, Engine& engine
         static const double cpu_frac = std::getenv("SS_CPU_FRAC") ? std::atof(std::getenv("SS_CPU_FRAC")) : 0.0;
         bool on_cpu = cpu_frac > 0 && size_t(double(idx + 1) * cpu_frac) != size_t(double(idx) * cpu_frac);
         int cw = 0, ch = 0;
-        if (rc == 0 && d.width == SS_COEF_EDGE && d.height == SS_COEF_EDGE && on_cpu &&
+        if (rc == 0 && d.width == SS_COEF_EDGE && d.height == SS_COEF_EDGE && on_cpu && kHostSlot >= SS_COEF_BYTES &&
             ss_decode_coef(bytes.data(), bytes.size(), reinterpret_cast<short*>(slot), kHostSlot, &cw, &ch) == 0) {
           m.width = d.width; m.height = d.height; m.eligible = 2; m.bytes = SS_COEF_BYTES;
           std::memset(&d, 0, sizeof(d));

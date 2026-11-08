@@ -63,6 +63,12 @@ class YAMLConfig(BaseConfig):
                     print(f"Error creating DINOv3TeacherModel: {e}")
                     teacher_model_cfg['type'] = model_type
                     raise
+            elif model_type == "SelfTeacherModel":
+                from ..rtv4.self_teacher import SelfTeacherModel
+                self._teacher_model = SelfTeacherModel(**teacher_model_cfg)
+                teacher_model_cfg["type"] = model_type
+                if dist_utils.is_main_process():
+                    print("Loaded SelfTeacherModel (baseline encoder features).")
             elif model_type == "DINOv2TeacherModel":
                 try:
                     self._teacher_model = DINOv2TeacherModel(**teacher_model_cfg)

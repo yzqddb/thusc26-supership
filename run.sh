@@ -42,6 +42,18 @@ export PYTHONNOUSERSITE=1
 # (exit of a CUDA process on the eval VM: ~0.115 s -> ~0.07 s); the pipeline uses one compute stream.
 export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 
+# Default: the C++/CUDA worker (cpp/, built by ss_tools/build_w3.sh + the 576/150-query FP16 engine):
+# CPU threads read files and unstuff JPEG entropy data; the GPU does Huffman decoding, exact ISLOW
+# IDCT / upsampling / colour conversion / PIL BILINEAR resize, then TensorRT inference.
+if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1" ] && [ -x "$ROOT/cpp/runtime/supership_worker" ]; then
+  export SS_GPU_HUFF="${SS_GPU_HUFF:-1}" SS_GPU_WARM="${SS_GPU_WARM:-1}" SS_FAST_EXIT="${SS_FAST_EXIT:-1}"
+  export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD=0 SS_DECODE_ADAPTIVE=0
+  export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
+  export LD_LIBRARY_PATH="$ROOT/cpp/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  cd "$ROOT/cpp"
+  exec "$ROOT/cpp/runtime/supership_worker" --worker
+fi
+
 if [ "${SUBMISSION_BASELINE:-0}" = "1" ]; then
   exec "$PYTHON_BIN" supership/generate_submission.py --worker \
     --config configs/dfine/dfine_hgnetv2_s_supership.yml --weights weights/baseline.pth \

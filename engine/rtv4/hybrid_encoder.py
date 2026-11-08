@@ -304,8 +304,12 @@ class HybridEncoder(nn.Module):
                  eval_spatial_size=None,
                  version='dfine',
                  distill_teacher_dim=0,
+                 elan_c3=None,
                  ):
         super().__init__()
+        # elan_c3: optional (pruned) width of the first 1x1 conv inside each FPN/PAN RepNCSPELAN4
+        # block; None keeps the original hidden_dim * 2. External widths are unchanged.
+        self.elan_c3 = elan_c3
         self.in_channels = in_channels
         self.feat_strides = feat_strides
         self.hidden_dim = hidden_dim
@@ -362,7 +366,7 @@ class HybridEncoder(nn.Module):
             else:
                 self.lateral_convs.append(ConvNormLayer_fuse(hidden_dim, hidden_dim, 1, 1, act=act))
             self.fpn_blocks.append(
-                RepNCSPELAN4(hidden_dim * 2, hidden_dim, hidden_dim * 2, round(expansion * hidden_dim // 2), round(3 * depth_mult), act=act) \
+                RepNCSPELAN4(hidden_dim * 2, hidden_dim, elan_c3 or hidden_dim * 2, round(expansion * hidden_dim // 2), round(3 * depth_mult), act=act) \
                 if version == 'dfine' else CSPLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion, bottletype=VGGBlock)
             )
 
@@ -375,7 +379,7 @@ class HybridEncoder(nn.Module):
                 if version == 'dfine' else ConvNormLayer_fuse(hidden_dim, hidden_dim, 3, 2, act=act)
             )
             self.pan_blocks.append(
-                RepNCSPELAN4(hidden_dim * 2, hidden_dim, hidden_dim * 2, round(expansion * hidden_dim // 2), round(3 * depth_mult), act=act) \
+                RepNCSPELAN4(hidden_dim * 2, hidden_dim, elan_c3 or hidden_dim * 2, round(expansion * hidden_dim // 2), round(3 * depth_mult), act=act) \
                 if version == 'dfine' else CSPLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion, bottletype=VGGBlock)
             )
 

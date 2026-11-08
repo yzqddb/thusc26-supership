@@ -70,7 +70,8 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
         teacher_encoder_output_for_distillation = None
         if teacher_model is not None:
             with torch.no_grad():
-                teacher_encoder_output_for_distillation = teacher_model(samples).detach()
+                _t = teacher_model(samples)
+                teacher_encoder_output_for_distillation = [x.detach() for x in _t] if isinstance(_t, (list, tuple)) else _t.detach()
 
         if scaler is not None:
             with torch.autocast(device_type=str(device), cache_enabled=True):
@@ -89,6 +90,8 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
 
             with torch.autocast(device_type=str(device), enabled=False):
                 loss_dict = criterion(outputs, targets, **metas)
+                if "kd_loss" in outputs:
+                    loss_dict["loss_fpnkd"] = outputs["kd_loss"]
 
             loss = sum(loss_dict.values())
             scaler.scale(loss).backward()

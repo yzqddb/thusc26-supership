@@ -38,6 +38,18 @@ class RTv4(nn.Module):
 
         x_decoder_out = self.decoder(x_fpn_features, targets)
 
+        # Feature distillation from a frozen baseline encoder (SelfTeacherModel returns a list).
+        if self.training and isinstance(teacher_encoder_output, (list, tuple)):
+            import os
+            import torch.nn.functional as F
+            weight = float(os.environ.get("SS_KD_WEIGHT", "2.0"))
+            kd = 0.0
+            for s_feat, t_feat in zip(x_fpn_features, teacher_encoder_output):
+                if t_feat.shape[-2:] != s_feat.shape[-2:]:
+                    t_feat = F.interpolate(t_feat, size=s_feat.shape[-2:], mode="bilinear", align_corners=False)
+                kd = kd + F.mse_loss(s_feat.float(), t_feat.float())
+            x_decoder_out["kd_loss"] = kd * weight
+
         if self.training and student_distill_output is not None and teacher_encoder_output is not None:
             x_decoder_out['student_distill_output'] = student_distill_output
             x_decoder_out['teacher_encoder_output'] = teacher_encoder_output
