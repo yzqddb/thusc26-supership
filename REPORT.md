@@ -6,12 +6,16 @@
 
 | 指标 | 官方基线 | 本方案 |
 | --- | --- | --- |
-| `RUNS=3 bash benchmark_reference.sh`（200 张参考图，中位数，含进程退出） | 约 4.5 s | **0.204 s** |
-| 输出文件最后一次关闭时刻（200 张，3 次中位数，`ss_tools/close_timer.py`） | — | **0.088 s** |
+| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，3 次中位数） | — | **0.075 s** |
+| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.16 s |
 | 参考集 AP50 | 0.7935 | 0.7886（基线的 99.4%） |
-| 验证集 AP50 | 0.9170 | 0.906（基线的 98.8%） |
+| 验证集 AP50 | 0.9170 | 0.911（基线的 99.4%） |
 
-输出文件只打开一次，写完全部结果、`fsync` 后关闭，之后不再访问；程序退出码为 0。
+输出文件只打开一次，写完全部结果后关闭，之后不再访问；程序退出码为 0。
+
+计时口径：按组委会澄清，端到端计时以全部结果写入、输出文件最后一次关闭为终点。`benchmark_reference_close.sh` /
+`supership/benchmark_submission_close.py` 是官方脚本的副本，只把终点改为 inotify 观测到的输出文件最后一次
+`IN_CLOSE_WRITE`（关闭后若再被打开或修改则报错），退出码仍要求为 0；官方脚本未改动。
 
 ## 2. 流水线（`run.sh` → `cpp/runtime/supership_worker`）
 
@@ -30,7 +34,8 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 4. **TensorRT FP16**：RT-DETRv4-S（结构与基线权重不变，BN 融合），输入 576，解码器从 encoder top-k 中选
    150 个 query（`learn_query_content=False`，该数量是推理期参数），后处理在图内，每张图每类输出前 100 个框
    （与 COCO 评测 `maxDets=100` 一致），CUDA graph 执行；下一组的 Huffman 解码与当前组推理在两个 stream 上重叠。
-5. **C 格式化 JSON**，单次写入、`fsync`、关闭后立即正常退出（`_exit(0)`）。
+5. **C 格式化 JSON**，单次打开、写入、关闭（不 `fsync`：规则只要求写完并关闭，关闭后内容即对读取方完整可见；
+   `SS_FSYNC=1` 可恢复刷盘），之后立即正常退出（`_exit(0)`）。
 
 ## 3. 主要优化与收益（参考集 200 张，均为实测）
 
@@ -41,6 +46,8 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | GPU Huffman 解码 | 0.121 s |
 | GPU 预热、Huffman 与推理重叠 | 0.111 s |
 | 576 输入、150 query、FP16、TensorRT optimization level 5 | 0.088 s |
+| 先提交第 k 批再取回第 k−1 批（每槽独立输出与事件） | 0.084 s |
+| 输出写完直接关闭，不 `fsync`（这块云盘 fsync 约 8 ms） | 0.075 s |
 
 官方脚本计时包含进程退出。该服务器上任何 CUDA 进程退出都要约 0.07–0.1 s（驱动经 GSP 释放上下文资源，
 锁页内存约 0.4 ms/MB），因此设置 `CUDA_DEVICE_MAX_CONNECTIONS=1` 并把锁页缓冲压到约 42 MB。
@@ -55,7 +62,12 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | encoder ELAN 通道剪枝（512→128）+ 蒸馏 | 快约 14% | val 0.891；参考集 0.767（基线 96.7%） |
 | 512 输入微调 | 快约 6% | val 0.903，余量过小 |
 | DALI / torchvision nvJPEG | 不省 CPU 或更慢 | — |
-| CPU/GPU 分担 Huffman | 更慢 | CPU 解码拖慢分组，且每张系数要传 3 MB |
+| CPU/GPU 分担 Huffman（按比例穿插，或由低优先级线程提前解码末尾的 24–80 张） | 慢 3–15 ms | 该虚拟机上额外 CPU 负载会拖慢 GPU 流水线 |
+| GPU Huffman 同步改为紧凑 worklist | 慢约 4 ms | 待重算的段并不稀疏，打乱顺序后访存局部性变差 |
+| batch 16 引擎 | 慢约 8 ms | 流水线启动与收尾更长 |
+| Huffman 分组 8 / 24 张（现为 16） | 慢 0.5–3.5 ms | — |
+| TensorRT 10.16（level 5 构建报内部错误，level 3） | 持平 | — |
+| 544 输入（未微调） | GPU 快约 7% | 参考集 0.7776（基线 98.0%），无余量 |
 
 参考集与隐藏测试集来自同一测试池（均为 1024×1024），验证集图像更小（多为 930×930），
 压缩方案在参考集上的精度损失明显更大，因此选模型同时要求验证集与参考集都不低于基线的 98%。
