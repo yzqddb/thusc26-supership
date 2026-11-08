@@ -87,21 +87,54 @@ static __device__ __forceinline__ int upsample(const uint8_t* c, int hw, int Y, 
 }
 
 // inter: [batch][3][S][SS_SIZE]
-__global__ void ss_coef_hpass(const SSResizeInfo* info, const uint8_t* yuv, const int* hidx, const int* hk,
+// One block = one source row y and 128 consecutive output columns. The upsampled, colour-converted
+// source pixels the block needs (about 128 * scale + taps) are computed once into shared memory
+// instead of once per tap; identical arithmetic, so the result is unchanged.
+static __device__ __forceinline__ void rgb_at(const uint8_t* Yp, const uint8_t* Up, const uint8_t* Vp, const int* tab,
+                                              int y, int sx, int& r, int& g, int& bl) {
+  constexpr int S = SS_COEF_EDGE, hw = S / 2;
+  int yy = Yp[y * S + sx], cb = upsample(Up, hw, y, sx), cr = upsample(Vp, hw, y, sx);
+  r = min(max(yy + tab[cr], 0), 255);
+  g = min(max(yy + ((tab[768 + cb] + tab[512 + cr]) >> 16), 0), 255);
+  bl = min(max(yy + tab[256 + cb], 0), 255);
+}
+#define SS_HPASS_SMEM 512
+__global__ void __launch_bounds__(128) ss_coef_hpass(const SSResizeInfo* info, const uint8_t* yuv, const int* hidx, const int* hk,
                               const int* tab, uint8_t* inter) {
   constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS, hw = S / 2;
-  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, b = blockIdx.z;
-  if (x >= OUT || info[b].already_chw != 2) return;
+  int b = blockIdx.z;
+  if (info[b].already_chw != 2) return;  // uniform per block
+  int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y;
+  bool valid = x < OUT;
   const uint8_t* Yp = yuv + size_t(b) * SS_COEF_YUV;
   const uint8_t* Up = Yp + S * S;
   const uint8_t* Vp = Up + hw * hw;
+  __shared__ int lo_s, hi_s;
+  __shared__ uint8_t sr[SS_HPASS_SMEM], sg[SS_HPASS_SMEM], sb[SS_HPASS_SMEM];
+  if (threadIdx.x == 0) { lo_s = S; hi_s = -1; }
+  __syncthreads();
+  if (valid) {
+    int lo = S, hi = -1;
+    for (int t = 0; t < taps; t++) { int sx = hidx[x * taps + t]; lo = min(lo, sx); hi = max(hi, sx); }
+    atomicMin(&lo_s, lo); atomicMax(&hi_s, hi);
+  }
+  __syncthreads();
+  int lo = lo_s, n = hi_s - lo_s + 1;
+  bool cached = n <= SS_HPASS_SMEM;
+  if (cached) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+      int r, g, bl; rgb_at(Yp, Up, Vp, tab, y, lo + i, r, g, bl);
+      sr[i] = (uint8_t)r; sg[i] = (uint8_t)g; sb[i] = (uint8_t)bl;
+    }
+  }
+  __syncthreads();
+  if (!valid) return;
   int ar = 1 << 21, ag = 1 << 21, ab = 1 << 21;
   for (int t = 0; t < taps; t++) {
     int sx = hidx[x * taps + t], k = hk[x * taps + t];
-    int yy = Yp[y * S + sx], cb = upsample(Up, hw, y, sx), cr = upsample(Vp, hw, y, sx);
-    int r = min(max(yy + tab[cr], 0), 255);
-    int g = min(max(yy + ((tab[768 + cb] + tab[512 + cr]) >> 16), 0), 255);
-    int bl = min(max(yy + tab[256 + cb], 0), 255);
+    int r, g, bl;
+    if (cached) { r = sr[sx - lo]; g = sg[sx - lo]; bl = sb[sx - lo]; }
+    else rgb_at(Yp, Up, Vp, tab, y, sx, r, g, bl);
     ar += r * k; ag += g * k; ab += bl * k;
   }
   size_t plane = size_t(S) * OUT, o = (size_t(b) * 3 * S + y) * OUT + x;

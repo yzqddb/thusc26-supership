@@ -25,7 +25,7 @@ DEF="-DSS_MODEL_SIZE=${MODEL_SIZE:-640} -DSS_MODEL_BATCH=${MODEL_BATCH:-8} -DSS_
 B=/tmp/w3_build; mkdir -p $B
 $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_resize_variable.cu -o $B/resize.o
 $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_coef.cu -o $B/coef_cu.o
-$CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 -I runtime -c runtime/ss_huff.cu -o $B/huff.o
+$CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_huff.cu -o $B/huff.o
 g++ -std=c++17 -O3 $DEF -I runtime -I $CUDA_HOME/include -c runtime/ss_coef_host.cpp -o $B/coef_host.o
 gcc -O2 -I $HOME/supership/runtime/include -c runtime/ss_coef_extract.c -o $B/coef_extract.o
 g++ -std=c++17 -O3 -c runtime/ss_json_chars.cpp -o $B/json.o
