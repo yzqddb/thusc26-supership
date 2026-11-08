@@ -49,6 +49,12 @@ s = sub(s, "  void wait_copy(int slot) {", r'''  // GPU Huffman path: inputs are
   cudaStream_t stream() const { return stream_; }
   void wait_copy(int slot) {''')
 open(p, "w").write(s)
+# In GPU-Huffman mode the CPU decode ring (kSlots x SS_RAW_STRIDE of pinned memory) is never used:
+# allocate only one image worth, since pinned host memory is expensive to release at process exit.
+s = sub(s, 'add_tensor("images", {kBatch, 3, kSize, kSize}, nvinfer1::DataType::kUINT8, &images_, &dev_images_, kBatch * kPixels, kSlots * size_t(SS_RAW_STRIDE));',
+        'add_tensor("images", {kBatch, 3, kSize, kSize}, nvinfer1::DataType::kUINT8, &images_, &dev_images_, kBatch * kPixels, '
+        '(std::getenv("SS_GPU_HUFF") && std::string(std::getenv("SS_GPU_HUFF")) == "1") ? size_t(SS_RAW_STRIDE) : kSlots * size_t(SS_RAW_STRIDE));')
+open(p, "w").write(s)
 print("huff engine patched")
 
 RUN_HUFF = r'''
