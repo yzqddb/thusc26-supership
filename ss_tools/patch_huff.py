@@ -54,9 +54,12 @@ print("huff engine patched")
 RUN_HUFF = r'''
 // ---------------------------------------------------------------------------- GPU Huffman pipeline
 namespace huffpipe {
-constexpr int kChunk = 40;
-constexpr size_t kHostSlot = 1310720;  // entropy data (or CHW fallback pixels) per image
-struct ImgMeta { int width = 0, height = 0, eligible = 0; size_t bytes = 0; };
+#ifndef SS_HUFF_CHUNK
+#define SS_HUFF_CHUNK 40
+#endif
+constexpr int kChunk = SS_HUFF_CHUNK;
+constexpr size_t kHostSlot = SS_COEF_BYTES + 4096;  // entropy data, CPU coefficients or CHW fallback pixels
+struct ImgMeta { int width = 0, height = 0, eligible = 0; size_t bytes = 0; };  // eligible: 1 GPU, 2 CPU coefficients
 struct HostChunk {
   unsigned char* slots = nullptr;  // pinned, kChunk * kHostSlot
   SSHuffImage* desc = nullptr;     // pinned, kChunk
@@ -127,7 +130,14 @@ size_t run_huff(const std::vector<Image>& images, Writer& writer, Engine& engine
         SSHuffImage& d = h.desc[pos];
         ImgMeta m;
         int rc = bytes.empty() ? -1 : ss_huff_prepare(bytes.data(), bytes.size(), &d, slot, kHostSlot);
-        if (rc == 0 && d.width == SS_COEF_EDGE && d.height == SS_COEF_EDGE) {
+        static const double cpu_frac = std::getenv("SS_CPU_FRAC") ? std::atof(std::getenv("SS_CPU_FRAC")) : 0.0;
+        bool on_cpu = cpu_frac > 0 && size_t(double(idx + 1) * cpu_frac) != size_t(double(idx) * cpu_frac);
+        int cw = 0, ch = 0;
+        if (rc == 0 && d.width == SS_COEF_EDGE && d.height == SS_COEF_EDGE && on_cpu &&
+            ss_decode_coef(bytes.data(), bytes.size(), reinterpret_cast<short*>(slot), kHostSlot, &cw, &ch) == 0) {
+          m.width = d.width; m.height = d.height; m.eligible = 2; m.bytes = SS_COEF_BYTES;
+          std::memset(&d, 0, sizeof(d));
+        } else if (rc == 0 && d.width == SS_COEF_EDGE && d.height == SS_COEF_EDGE) {
           m.width = d.width; m.height = d.height; m.eligible = 1; m.bytes = ss_huff_entropy_bytes(&d);
         } else {
           // CPU fallback: full RGB decode, then the worker's resize to CHW at the network size
@@ -186,14 +196,20 @@ size_t run_huff(const std::vector<Image>& images, Writer& writer, Engine& engine
     }
     if (c == 0) ss_mark("chunk0_prepared");
     int total = 0;
-    for (int i = 0; i < m; ++i) { h.desc[i].seg0 = total; total += h.meta[i].eligible ? h.desc[i].nseg : 0; }
+    for (int i = 0; i < m; ++i) { h.desc[i].seg0 = total; total += h.meta[i].eligible == 1 ? h.desc[i].nseg : 0; }
     if (c >= 2) cuda_check(cudaStreamWaitEvent(hs, buf_free[b], 0), "wait buffer");
     for (int i = 0; i < m; ++i)
-      cuda_check(cudaMemcpyAsync(dev_raw[b] + size_t(i) * SS_RAW_STRIDE, h.slots + size_t(i) * kHostSlot, h.meta[i].bytes,
-                                 cudaMemcpyHostToDevice, hs), "huff copy");
+      if (h.meta[i].eligible != 2)
+        cuda_check(cudaMemcpyAsync(dev_raw[b] + size_t(i) * SS_RAW_STRIDE, h.slots + size_t(i) * kHostSlot, h.meta[i].bytes,
+                                   cudaMemcpyHostToDevice, hs), "huff copy");
     cuda_check(cudaMemcpyAsync(dev_desc[b], h.desc, m * sizeof(SSHuffImage), cudaMemcpyHostToDevice, hs), "desc copy");
     ss_huff_launch(dev_desc[b], dev_raw[b], SS_RAW_STRIDE, m, total, reinterpret_cast<short*>(dev_coef[b]),
                    SS_RAW_STRIDE / 2, &work, 40, hs);
+    // CPU-decoded coefficients go straight into the payload buffer, after the decoder cleared it
+    for (int i = 0; i < m; ++i)
+      if (h.meta[i].eligible == 2)
+        cuda_check(cudaMemcpyAsync(dev_coef[b] + size_t(i) * SS_RAW_STRIDE, h.slots + size_t(i) * kHostSlot, SS_COEF_BYTES,
+                                   cudaMemcpyHostToDevice, hs), "cpu coef copy");
     cuda_check(cudaStreamSynchronize(hs), "huff decode");
     if (*work.flag_host) {  // not converged within 40 passes: run again with more passes
       ss_huff_launch(dev_desc[b], dev_raw[b], SS_RAW_STRIDE, m, total, reinterpret_cast<short*>(dev_coef[b]),
