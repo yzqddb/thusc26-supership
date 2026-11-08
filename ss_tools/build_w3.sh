@@ -16,6 +16,7 @@ python3 $T/patch_overlap.py
 python3 $T/patch_writer.py
 python3 $T/patch_nosync.py
 python3 $T/patch_async.py
+python3 $T/patch_prep.py
 sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
 cd ..
 cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12
