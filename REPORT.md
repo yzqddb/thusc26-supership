@@ -107,6 +107,7 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 | 2 层 decoder + 544 / 512 输入 | GPU 快 6% / 18% | 参考集 0.7751（97.7%）/ 0.7711（97.2%），低于门槛 |
 | INT8 PTQ（TensorRT 隐式量化，训练集 256 张校准，backbone+encoder；仅卷积或全部层；entropy / minmax） | 仅卷积快 15%，全部快 28% | 最好为仅卷积 minmax：val 0.857，参考集 0.711（89.6%），远低于门槛 |
 | INT8 QAT（`ss_tools/qat.py`：BN 折叠，backbone+encoder 91 个卷积按通道/按张量 INT8 fake-quant，以 FP 模型 encoder 输出为目标在训练集上蒸馏，无标注） | PyTorch 中精度：6 epoch 参考集 0.7972、val 0.9029（2 epoch 0.8056 / 0.9007） | TensorRT 不提速：显式 Q/DQ 3.49 ms/批（单独的量化 kernel、depthwise/小卷积 INT8 更慢），只量化重卷积 2.57、只量化 encoder 2.33；QAT 范围 + 隐式 INT8 2.3–2.6 ms/批（非版本兼容构建；隐式校准与版本兼容构建不能同时使用），均不快于 FP16 的 2.22 |
+| backbone+encoder 全部运算 INT8（隐式量化；`qat_full.py` / `qat_full2.py` QAT，`build_qatf_engine.sh`：先在插件融合前的图上做 TensorRT min/max 校准，再把范围用于版本兼容引擎） | 1.95–1.98 ms/批，端到端 0.059 s | TensorRT 实测精度远低于 PyTorch 模拟：模块级 QAT 模拟参考集 0.794 → 引擎 0.656；逐运算 QAT 模拟（每个张量都量化，比 TensorRT 更严）0.776 → 引擎 0.579（val 0.788）。不排除 AIFI 时更快但同样不达标；原因未定位 |
 
 参考集与隐藏测试集来自同一测试池（均为 1024×1024），验证集图像更小（多为 930×930），
 压缩方案在参考集上的精度损失明显更大，因此选模型同时要求验证集与参考集都不低于基线的 98%。

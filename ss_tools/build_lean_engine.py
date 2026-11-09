@@ -41,7 +41,9 @@ def make_calibrator(network, count):
             return None
 
         def write_calibration_cache(self, cache):
-            pass
+            out = os.environ.get("CALIB_CACHE_OUT")
+            if out:
+                open(out, "wb").write(bytes(cache))
     return C()
 
 
@@ -60,6 +62,9 @@ def main():
     parser.add_argument("--workspace-gb", type=int, default=4)
     parser.add_argument("--optimization-level", type=int, default=1)
     parser.add_argument("--int8", action="store_true", help="honour Q/DQ nodes (explicit INT8 quantisation)")
+    parser.add_argument("--tensor-ranges", help="JSON {tensor name: amax}: implicit INT8 with these ranges for the backbone/encoder, everything else FP16")
+    parser.add_argument("--calibrate", action="store_true", help="min/max calibration on training images (non version-compatible; CALIB_CACHE_OUT saves the cache)")
+    parser.add_argument("--probe-int8", action="store_true", help="speed probe: every backbone/encoder tensor gets range +-8 (accuracy meaningless)")
     parser.add_argument("--ranges", help="JSON {conv layer name: input amax}: implicit INT8 for exactly those convolutions")
     args = parser.parse_args()
     logger = trt.Logger(trt.Logger.INFO if os.environ.get("TRT_INFO") else trt.Logger.WARNING)
@@ -80,6 +85,45 @@ def main():
     config.set_flag(trt.BuilderFlag.FP16)
     if args.int8:
         config.set_flag(trt.BuilderFlag.INT8)
+    if args.calibrate:
+        config.set_flag(trt.BuilderFlag.INT8)
+        config.int8_calibrator = make_calibrator(network, int(os.environ.get("CALIB_COUNT", "256")))
+    if args.tensor_ranges or args.probe_int8:
+        import json
+        ranges = json.load(open(args.tensor_ranges)) if args.tensor_ranges else None
+        config.set_flag(trt.BuilderFlag.INT8)
+        config.set_flag(trt.BuilderFlag.PREFER_PRECISION_CONSTRAINTS)
+        scope = ("/model/backbone/", "/model/encoder/")
+        heavy = (trt.LayerType.CONVOLUTION, trt.LayerType.MATRIX_MULTIPLY, trt.LayerType.POOLING, trt.LayerType.RESIZE)
+        floats = (trt.float32, trt.float16)
+        set_n = miss = 0
+        # tensors read by the deformable-sampling plugin stay FP16 (the plugin has no INT8 input)
+        plugin_in = set()
+        for i in range(network.num_layers):
+            layer = network.get_layer(i)
+            if layer.type == trt.LayerType.PLUGIN_V2:
+                plugin_in.update(layer.get_input(j).name for j in range(layer.num_inputs) if layer.get_input(j) is not None)
+        for i in range(network.num_inputs):
+            t = network.get_input(i)
+            if t.dtype in floats:
+                t.dynamic_range = (-8.0, 8.0)
+        for i in range(network.num_layers):
+            layer = network.get_layer(i)
+            # the AIFI attention (/model/encoder/encoder*) stays FP16, as in qat_full.py
+            inside = any(x in layer.name for x in scope) and (os.environ.get("INT8_AIFI") == "1" or "/model/encoder/encoder" not in layer.name)
+            for j in range(layer.num_outputs):
+                t = layer.get_output(j)
+                if t.dtype not in floats:
+                    continue
+                if ranges is None:
+                    t.dynamic_range = (-8.0, 8.0); set_n += 1
+                elif t.name in ranges and inside and t.name not in plugin_in:
+                    a = float(ranges[t.name]); t.dynamic_range = (-a, a); set_n += 1
+                elif inside:
+                    miss += 1
+            if not inside and layer.type in heavy:
+                layer.precision = trt.float16
+        print("int8 tensor ranges set:", set_n, "missing in scope:", miss, flush=True)
     if args.ranges:
         import json
         ranges = json.load(open(args.ranges))
