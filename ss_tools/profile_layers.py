@@ -17,6 +17,8 @@ parser = trt.OnnxParser(net, logger)
 assert parser.parse_from_file(onnx_path)
 cfg = builder.create_builder_config()
 cfg.set_flag(trt.BuilderFlag.FP16)
+if os.environ.get("INT8"):
+    cfg.set_flag(trt.BuilderFlag.INT8)
 cfg.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
 cfg.builder_optimization_level = level
 cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 4 << 30)

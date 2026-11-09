@@ -13,8 +13,16 @@ ctypes.CDLL(plugin, mode=ctypes.RTLD_GLOBAL)
 lean = base.load_runtime(lean_path)
 lean.engine_host_code_allowed = True
 ctxs = []
+full = None
 for path in engines:
-    eng = lean.deserialize_cuda_engine(open(path, "rb").read())
+    if path.startswith("full:"):  # non-version-compatible engine: full runtime + plugin
+        path = path[5:]
+        if full is None:
+            ctypes.CDLL(os.path.join(site, "tensorrt_libs/libnvinfer.so.10"), mode=ctypes.RTLD_GLOBAL)
+            full = trt.Runtime(logger)
+        eng = full.deserialize_cuda_engine(open(path, "rb").read())
+    else:
+        eng = lean.deserialize_cuda_engine(open(path, "rb").read())
     ctx = eng.create_execution_context()
     keep = []
     for i in range(eng.num_io_tensors):
@@ -25,7 +33,7 @@ for path in engines:
         if n == "sizes": t.fill_(1024)
         if n == "images": t.random_(0, 255)
         keep.append(t); ctx.set_tensor_address(n, t.data_ptr())
-    ctxs.append((path, eng, ctx, keep))
+    ctxs.append((path, eng, ctx, keep))  # noqa
 s = torch.cuda.Stream()
 res = {p: [] for p in engines}
 for rnd in range(5):
