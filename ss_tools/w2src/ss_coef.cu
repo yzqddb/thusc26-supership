@@ -94,9 +94,20 @@ static __device__ __forceinline__ void rgb_at(const uint8_t* Yp, const uint8_t* 
                                               int y, int sx, int& r, int& g, int& bl) {
   constexpr int S = SS_COEF_EDGE, hw = S / 2;
   int yy = Yp[y * S + sx], cb = upsample(Up, hw, y, sx), cr = upsample(Vp, hw, y, sx);
+#ifndef SS_TAB_LOOKUP
+  // libjpeg-turbo's ycc_rgb tables (ss_coef_host.cpp) computed inline: same integers, no
+  // divergent table loads. FIX(1.40200) = 91881, FIX(1.77200) = 116130, FIX(0.71414) = 46802,
+  // FIX(0.34414) = 22554; >> is an arithmetic shift, as in the host table construction.
+  (void)tab;
+  int xcr = cr - 128, xcb = cb - 128;
+  r = min(max(yy + ((91881 * xcr + 32768) >> 16), 0), 255);
+  g = min(max(yy + (((-22554 * xcb + 32768) + (-46802 * xcr)) >> 16), 0), 255);
+  bl = min(max(yy + ((116130 * xcb + 32768) >> 16), 0), 255);
+#else
   r = min(max(yy + tab[cr], 0), 255);
   g = min(max(yy + ((tab[768 + cb] + tab[512 + cr]) >> 16), 0), 255);
   bl = min(max(yy + tab[256 + cb], 0), 255);
+#endif
 }
 #define SS_HPASS_SMEM 512
 #ifndef SS_PREP_BLOCK
