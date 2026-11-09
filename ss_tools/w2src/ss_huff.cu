@@ -40,6 +40,10 @@ __device__ __forceinline__ void volatile_store(int4* p, int4 v) {
   q[0] = v.x; q[1] = v.y; q[2] = v.z; q[3] = v.w;
 }
 
+#ifndef SS_HUFF_HOPS
+#define SS_HUFF_HOPS 64
+#endif
+
 __device__ __forceinline__ int comp_of(int blk) { return blk < 4 ? 0 : blk - 3; }
 
 // One symbol. Outputs: zz (zig-zag index of a value, -1 if none), s (value bit count), v (raw bits),
@@ -124,18 +128,26 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
   if (j == 0) { st.p = 0; st.blk = 0; st.z = 0; }
   else if (first_pass) { st.p = (long long)j * SS_HUFF_SEG_BITS; st.blk = 0; st.z = 0; }
   else st = unpack(volatile_load(rec + g));
-  bool last = j == im.nseg - 1;
-  long long end = last ? im.nbits : (long long)(j + 1) * SS_HUFF_SEG_BITS;
-  int zz, s; unsigned v; bool started; int nb = 0;
-  while (st.p < end) { step(im, d, nbytes, st, zz, s, v, started); nb += started; }
-  counts[g] = nb;
-  if (last) return;
-  int4 r = pack(st);
-  int4 old = volatile_load(rec + g + 1);
-  if (first_pass || r.x != old.x || r.y != old.y || r.z != old.z || r.w != old.w) {
+  // After the first pass, a thread whose end state changed goes on decoding the following segments
+  // itself (up to SS_HUFF_HOPS of them) instead of leaving each one to the next pass. Every changed
+  // start state is still marked dirty, and convergence is still a pass in which no state changes,
+  // so the decoded result is the same.
+  for (int hop = 0;; ++hop) {
+    bool last = j == im.nseg - 1;
+    long long end = last ? im.nbits : (long long)(j + 1) * SS_HUFF_SEG_BITS;
+    int zz, s; unsigned v; bool started; int nb = 0;
+    while (st.p < end) { step(im, d, nbytes, st, zz, s, v, started); nb += started; }
+    counts[g] = nb;
+    if (last) return;
+    int4 r = pack(st);
+    int4 old = volatile_load(rec + g + 1);
+    bool changed = r.x != old.x || r.y != old.y || r.z != old.z || r.w != old.w;
+    if (!first_pass && !changed) return;
     volatile_store(rec + g + 1, r);
-    dirty[g + 1] = 1;
+    dirty[g + 1] = 1;    // still recomputed by its own thread next pass: the walk only speeds up propagation
     *flag = 1;
+    if (first_pass || hop >= SS_HUFF_HOPS) return;
+    ++g; ++j;            // continue with the next segment from its new start state
   }
 }
 
@@ -179,6 +191,11 @@ __device__ __forceinline__ short* block_ptr(short* base, const SSHuffImage& im, 
 // Decode again and write coefficients (DC as differences) into zero-initialised payloads.
 __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total,
                         const int4* rec, const int* starts, short* out, size_t stride) {
+  // de-zigzag through shared memory: threads of a warp index the table at different positions,
+  // which the constant cache would serialise
+  __shared__ unsigned char zzs[64];
+  if (threadIdx.x < 64) zzs[threadIdx.x] = (unsigned char)kZigzag[threadIdx.x];
+  __syncthreads();
   int g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= total) return;
   int i = image_of(imgs, n, g);
@@ -196,7 +213,7 @@ __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_
   while (st.p < end) {
     step(im, d, nbytes, st, zz, s, v, started);
     if (started) { ++cur; blk = cur < total_blocks ? block_ptr(base, im, cur) : nullptr; }
-    if (zz >= 0 && blk) blk[kZigzag[zz]] = (short)extend(v, s);
+    if (zz >= 0 && blk) blk[zzs[zz]] = (short)extend(v, s);
   }
 }
 

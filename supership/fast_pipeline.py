@@ -648,6 +648,11 @@ def build_runtime_fast(config_path, weights_path, device, size=None):
         # Queries are selected from the encoder top-k (learn_query_content=False), so the
         # count is an inference-time choice; the weights do not depend on it.
         cfg.yaml_cfg.setdefault("DFINETransformer", {})["num_queries"] = int(os.environ["SS_NUM_QUERIES"])
+    if os.environ.get("SS_EVAL_IDX"):
+        # Every decoder layer is trained (deep supervision) and, with layer_scale 1, all layers and
+        # heads have the same shapes, so stopping at an earlier layer is an inference-time pruning
+        # choice that loads the same weights.
+        cfg.yaml_cfg.setdefault("DFINETransformer", {})["eval_idx"] = int(os.environ["SS_EVAL_IDX"])
 
     model = cfg.model.to(device)
     state = torch.load(weights_path, map_location="cpu")

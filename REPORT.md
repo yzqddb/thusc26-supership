@@ -6,10 +6,10 @@
 
 | 指标 | 官方基线 | 本方案 |
 | --- | --- | --- |
-| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，3 次中位数） | — | **0.072 s** |
-| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.16 s |
-| 参考集 AP50 | 0.7935 | 0.7886（基线的 99.4%） |
-| 验证集 AP50 | 0.9170 | 0.9108（基线的 99.3%，正式 worker 实测） |
+| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，3 次中位数） | — | **0.067 s** |
+| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.19 s |
+| 参考集 AP50 | 0.7935 | 0.7869（基线的 99.2%） |
+| 验证集 AP50 | 0.9170 | 0.9069（基线的 98.9%，正式 worker 实测，`ss_tools/worker_val.sh`） |
 
 输出文件只打开一次，写完全部结果后关闭，之后不再访问；程序退出码为 0。
 
@@ -31,9 +31,14 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
    DC 差分按分量并行前缀和。与 libjpeg 的系数逐个相同（200 张参考图 0 差异）。
 3. **GPU 预处理**（`ss_coef.cu`）：libjpeg-turbo ISLOW 反量化 + IDCT、h2v2 fancy upsampling、YCbCr→RGB、
    PIL BILINEAR（含抗锯齿）resize 到 576，全部整数运算，与“PIL 解码 + torchvision Resize”逐像素一致。
-4. **TensorRT FP16**：RT-DETRv4-S（结构与基线权重不变，BN 融合），输入 576，解码器从 encoder top-k 中选
-   150 个 query（`learn_query_content=False`，该数量是推理期参数），后处理在图内，每张图每类输出前 100 个框
-   （与 COCO 评测 `maxDets=100` 一致），CUDA graph 执行；下一组的 Huffman 解码与当前组推理在两个 stream 上重叠。
+4. **TensorRT FP16**：RT-DETRv4-S（基线权重，BN 融合），输入 576，解码器从 encoder top-k 中选
+   150 个 query（`learn_query_content=False`，该数量是推理期参数），只用前 2 个 decoder 层输出
+   （`eval_idx=1`：各层都有深度监督训练、形状相同，推理时剪去第 3 层，权重不变），后处理在图内，
+   每张图每类输出前 100 个框（与 COCO 评测 `maxDets=100` 一致），CUDA graph 执行。
+   ONNX 改写（`ss_tools/rewrite_value_view.py`）：deformable 采样直接读取 encoder 三个特征图的
+   `[B·8, 32, h, w]` 视图，去掉 D-FINE 中“展平→拼接→拆头→转置→切片”这串恒等变换（onnxruntime 上输出逐位相同）。
+   Huffman 解码（低优先级 stream）、预处理（单独 stream）与推理（高优先级 stream）重叠，
+   需要 `CUDA_DEVICE_MAX_CONNECTIONS>1`，否则各 stream 在一条硬件队列里按提交顺序串行。
 5. **C 格式化 JSON**，单次打开、写入、关闭（不 `fsync`：规则只要求写完并关闭，关闭后内容即对读取方完整可见；
    `SS_FSYNC=1` 可恢复刷盘），之后立即正常退出（`_exit(0)`）。
 
@@ -52,9 +57,18 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | hpass 每块先把所需源像素的上采样 + 颜色转换算一次放入共享内存 | 0.0730 s |
 | 输出 stdio 缓冲 1 MB → 64 KB（最后一批之后要写的更少） | 0.0727 s |
 | 预处理放到单独 stream，写两个 TensorRT 输入缓冲之一，与上一批推理重叠 | 0.072 s |
+| deformable 采样直接读 encoder 特征图视图（去掉每批约 28 MB 的转置），引擎每批 2.55 → 2.35 ms | 0.070 s |
+| `CUDA_DEVICE_MAX_CONNECTIONS` 1 → 4（此前多 stream 实际串行），指针表改在预处理 stream 上传 | 0.069 s |
+| Huffman 同步：状态改变的线程继续解后续段（每块 8 趟即收敛，原需 >12 趟）；stream 优先级；合成 meta 预热 | 0.069 s（GPU 上 Huffman 少约 1 ms） |
+| decoder 只用前 2 层（参考集 0.7869，val 0.9069） | 0.067 s |
 
 官方脚本计时包含进程退出。该服务器上任何 CUDA 进程退出都要约 0.07–0.1 s（驱动经 GSP 释放上下文资源，
-锁页内存约 0.4 ms/MB），因此设置 `CUDA_DEVICE_MAX_CONNECTIONS=1` 并把锁页缓冲压到约 42 MB。
+锁页内存约 0.4 ms/MB）。按 close 口径优化后 worker 使用 4 条硬件队列（close 时刻与 8 条相同、比 1 条快约
+2 ms；进程退出比 1 条多约 0.03 s，8 条时多约 0.06 s），锁页缓冲约 42 MB。
+
+当前时间构成（埋点 `TRACE=1` 构建 + `SS_TRACE=1`）：request 后约 2 ms 第一组 16 张完成 CPU 准备，约 3.5 ms
+开始第一批推理；之后 GPU 满载，25 批 TensorRT 单独约 2.15 ms/批（3 层 view 引擎；`ss_tools/time_engine.py` 计：3 层 2.35、2 层 2.24 ms/批），
+Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 ms。
 
 ## 4. 评估过但未采用的方案
 
@@ -79,6 +93,12 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | READY 前额外预热（合成 meta 解析、合成 JPEG 的 CPU 准备） | 无可测收益 | — |
 | 引擎构建时每个 tactic 计时 8 次（avg_timing_iterations=8） | 持平或略慢 | — |
 | 544 输入（未微调） | GPU 快约 7% | 参考集 0.7776（基线 98.0%），无余量 |
+| decoder 只用第 1 层（`eval_idx=0`） | GPU 快约 12% | val 0.8975（基线 97.9%），低于门槛 |
+| 100 / 120 个 query | 引擎不变快（level 5 下 2.366 vs 2.346 ms/批） | val 0.9080 / 0.9094 |
+| 插件 v2 直接读 NCHW/NHWC 特征图（不经 reshape 视图） | 引擎持平（2.551 vs 2.547 ms/批） | 视图方案更快（2.336） |
+| 4 条硬件队列下重测 CPU 分担 Huffman（10%/20%/30%） | 慢 2 / 4 / 6 ms | 整组要等最慢的 CPU 解码图 |
+| 4 条硬件队列下重测 Huffman 分组 8 / 24 张 | 慢约 3 ms / 持平 | — |
+| Huffman 链式前推上限 4/16/64 段；`k_write` zigzag 表放共享内存 | 无可测差别 | — |
 
 参考集与隐藏测试集来自同一测试池（均为 1024×1024），验证集图像更小（多为 930×930），
 压缩方案在参考集上的精度损失明显更大，因此选模型同时要求验证集与参考集都不低于基线的 98%。
@@ -96,5 +116,6 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 - TensorRT 10.7 头文件：`runtime/include/trt`（NVIDIA/TensorRT v10.7.0）
 
 构建：`bash ss_tools/build_final.sh`（生成 `cpp/runtime/`：worker、TensorRT lean 运行库、
-deformable 采样插件、libjpeg-turbo；引擎 `model_lean.engine` 由 `build_deform_engine.sh` 以 576、
-150 query、optimization level 5 导出构建）。
+deformable 采样插件、libjpeg-turbo）；引擎 `model_lean.engine` 由 `bash ss_tools/build_engine.sh OUT`
+构建（576 输入、150 query、前 2 个 decoder 层、deformable 融合 + 特征图视图改写、optimization level 5；
+导出与插件工具在 `~/cands/fp16_576`）。

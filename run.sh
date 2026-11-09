@@ -38,8 +38,9 @@ done
 export LD_LIBRARY_PATH="$LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SS_TURBOJPEG_LIB="$ROOT/runtime/lib/libturbojpeg.so.0"
 export PYTHONNOUSERSITE=1
-# One hardware work queue per context: far fewer driver objects to tear down at exit
-# (exit of a CUDA process on the eval VM: ~0.115 s -> ~0.07 s); the pipeline uses one compute stream.
+# Python pipeline: one hardware work queue per context (one compute stream; far fewer driver objects
+# to tear down at exit: ~0.115 s -> ~0.07 s on the eval VM).
+SS_USER_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-}"
 export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 
 # Default: the C++/CUDA worker (cpp/, built by ss_tools/build_w3.sh + the 576/150-query FP16 engine):
@@ -48,7 +49,10 @@ export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1" ] && [ -x "$ROOT/cpp/runtime/supership_worker" ]; then
   export SS_GPU_HUFF="${SS_GPU_HUFF:-1}" SS_GPU_WARM="${SS_GPU_WARM:-1}" SS_FAST_EXIT="${SS_FAST_EXIT:-1}"
   export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD=0 SS_DECODE_ADAPTIVE=0
-  export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
+  # C++ worker: Huffman decode, preprocessing and inference run on separate streams; with a single
+  # hardware queue they would execute in submission order instead of overlapping (4 queues: same
+  # speed as 8 up to the output close, less driver teardown at exit).
+  export CUDA_DEVICE_MAX_CONNECTIONS="${SS_USER_CONNECTIONS:-4}"
   export LD_LIBRARY_PATH="$ROOT/cpp/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   cd "$ROOT/cpp"
   exec "$ROOT/cpp/runtime/supership_worker" --worker

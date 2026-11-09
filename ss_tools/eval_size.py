@@ -37,7 +37,7 @@ def run(split, n, eng, batch):
 batch = 16
 for spec in sys.argv[1:]:
     n, q = (int(spec.split("q")[0]), int(spec.split("q")[1])) if "q" in spec else (int(spec), 0)
-    tag = "n%d" % n + ("q%d" % q if q else "")
+    tag = "n%d" % n + ("q%d" % q if q else "") + os.environ.get("TAG_SUFFIX", "")  # e.g. _e1 with SS_EVAL_IDX=1
     onnx = "runtime/size_%s.onnx" % tag
     if not os.path.exists(onnx):
         subprocess.run([sys.executable, "supership/export_fused.py", "--resize", "none", "--in-size", str(n), "--net-size", str(n),
