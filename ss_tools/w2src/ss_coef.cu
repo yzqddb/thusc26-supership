@@ -87,7 +87,7 @@ static __device__ __forceinline__ int upsample(const uint8_t* c, int hw, int Y, 
 }
 
 // inter: [batch][3][S][SS_SIZE]
-// One block = one source row y and 128 consecutive output columns. The upsampled, colour-converted
+// One block = one source row y and SS_PREP_BLOCK consecutive output columns. The upsampled, colour-converted
 // source pixels the block needs (about 128 * scale + taps) are computed once into shared memory
 // instead of once per tap; identical arithmetic, so the result is unchanged.
 static __device__ __forceinline__ void rgb_at(const uint8_t* Yp, const uint8_t* Up, const uint8_t* Vp, const int* tab,
@@ -99,7 +99,10 @@ static __device__ __forceinline__ void rgb_at(const uint8_t* Yp, const uint8_t* 
   bl = min(max(yy + tab[256 + cb], 0), 255);
 }
 #define SS_HPASS_SMEM 512
-__global__ void __launch_bounds__(128) ss_coef_hpass(const SSResizeInfo* info, const uint8_t* yuv, const int* hidx, const int* hk,
+#ifndef SS_PREP_BLOCK
+#define SS_PREP_BLOCK 192  // 576 output columns = 3 x 192: no partially idle blocks (128 left half a block idle)
+#endif
+__global__ void __launch_bounds__(SS_PREP_BLOCK) ss_coef_hpass(const SSResizeInfo* info, const uint8_t* yuv, const int* hidx, const int* hk,
                               const int* tab, uint8_t* inter) {
   constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS, hw = S / 2;
   int b = blockIdx.z;
@@ -168,7 +171,8 @@ extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* out
   constexpr int S = SS_COEF_EDGE, per = (S / 8) * (S / 8) + 2 * (S / 16) * (S / 16);
   constexpr long long total = (long long)per * SS_BATCH;
   ss_coef_idct<<<(unsigned)((total + 127) / 128), 128, 0, stream>>>(inputs, info, t->yuv);
-  dim3 block(128), gh((SS_SIZE + 127) / 128, S, SS_BATCH), gv((SS_SIZE + 127) / 128, SS_SIZE, SS_BATCH);
+  dim3 block(SS_PREP_BLOCK), gh((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, S, SS_BATCH),
+      gv((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, SS_SIZE, SS_BATCH);
   ss_coef_hpass<<<gh, block, 0, stream>>>(info, t->yuv, t->idx, t->kk, t->tab, t->inter);
   ss_coef_vpass<<<gv, block, 0, stream>>>(info, t->inter, t->idx, t->kk, output);
   return cudaGetLastError();
