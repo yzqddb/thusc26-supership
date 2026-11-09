@@ -1,5 +1,5 @@
 """Smaller first Huffman chunk (run inside runtime/ after patch_async): SS_FIRST_CHUNK images
-(default SS_FIRST_CHUNK_DEFAULT, a multiple of the batch size, at most the chunk size) form chunk 0,
+(default 8, a multiple of the batch size, at most the chunk size) form chunk 0,
 so the first inference starts earlier; the remaining images use the normal chunk size.
 Only the grouping changes; every image is processed identically.
 """
@@ -14,7 +14,7 @@ p = "supership_cuda_variable.cpp"
 s = open(p).read()
 s = sub(s, """  const size_t nchunks = (n + kChunk - 1) / kChunk;
   HostChunk* host = g_host;""", """#ifndef SS_FIRST_CHUNK_DEFAULT
-#define SS_FIRST_CHUNK_DEFAULT 16
+#define SS_FIRST_CHUNK_DEFAULT 8
 #endif
   static const size_t first = [] {
     int f = std::getenv("SS_FIRST_CHUNK") ? std::atoi(std::getenv("SS_FIRST_CHUNK")) : SS_FIRST_CHUNK_DEFAULT;
