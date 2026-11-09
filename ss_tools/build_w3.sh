@@ -21,6 +21,8 @@ python3 $T/patch_stage.py
 python3 $T/patch_passes.py
 python3 $T/patch_metawarm.py
 python3 $T/patch_prio.py
+python3 $T/patch_first.py
+python3 $T/patch_tail.py
 [ "${TRACE:-0}" = 1 ] && python3 $T/patch_trace.py
 sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
 cd ..

@@ -17,6 +17,7 @@ SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=${SS_NUM_QUERIES:-150} $PY -c "impo
   --root . --out $tmp/original.onnx --batch ${BATCH:-8} --size ${SIZE:-576} --device cuda:0
 $PY $T/rewrite_deform_onnx.py $tmp/original.onnx $tmp/fused.onnx
 $PY $T/rewrite_value_view.py $tmp/fused.onnx $tmp/view.onnx
+if [ "${SPLITPAD:-0}" = 1 ]; then $PY $T/rewrite_split_pad.py $tmp/view.onnx $tmp/view_sp.onnx && mv $tmp/view_sp.onnx $tmp/view.onnx; fi
 $PY -c "import ctypes,runpy,sys; ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); runpy.run_path(\"dev/build_lean_engine.py\",run_name=\"__main__\")" \
   $SITE/tensorrt_libs/libnvinfer.so.10 runtime/lib/libss_deform.so --model $tmp/view.onnx --output $OUT --workspace-gb 4 --optimization-level ${LEVEL:-5}
 echo "Built $OUT"
