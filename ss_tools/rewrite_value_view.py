@@ -41,8 +41,6 @@ assert dt.input[0] == dr.output[0] and list(dt.attribute[0].ints) == [0, 2, 3, 1
 slices = ["/model/decoder/decoder/Slice", "/model/decoder/decoder/Slice_1", "/model/decoder/decoder/Slice_2"]
 for s in slices:
     assert by_name[s].input[0] == dt.output[0]
-layers = [l for l in range(16) if f"/model/decoder/decoder/layers.{l}/cross_attn/Reshape_3" in by_name]
-assert layers == list(range(len(layers))) and layers, layers
 shape_name = "ss_value_view_shape"
 g.initializer.append(numpy_helper.from_array(np.array([-1, HEAD_DIM, 0, 0], dtype=np.int64), shape_name))
 views = []
@@ -51,24 +49,30 @@ for k, x in enumerate(maps):
     v = f"ss_value_view_{k}"
     new_nodes.append(helper.make_node("Reshape", [x, shape_name], [v], name=f"ss_value_view_{k}", allowzero=0))
     views.append(v)
+# value inputs of the sampling nodes, found structurally (auto-generated node names are not stable):
+# sampling node <- Reshape <- Slice k of the decoder's permuted memory
+producer0 = {o: n for n in nodes for o in n.output}
+slice_out = {by_name[sl].output[0]: k for k, sl in enumerate(slices)}
 replaced = 0
-for layer in layers:
-    for k in range(3):
-        old = by_name[f"/model/decoder/decoder/layers.{layer}/cross_attn/Reshape_{3 + k}"]
-        assert old.input[0] == by_name[slices[k]].output[0], old.name
-        for n in nodes:
-            if n.op_type in ("GridSample", "SSDeformableSample"):
-                for i, name in enumerate(n.input):
-                    if name == old.output[0]:
-                        if native:
-                            assert n.op_type == "SSDeformableSample"
-                            n.input[i] = maps[k]
-                            for a in n.attribute:
-                                if a.name == "plugin_version":
-                                    a.s = b"2"
-                        else:
-                            n.input[i] = views[k]
-                        replaced += 1
+old_views = set()
+samplers = [n for n in nodes if n.op_type in ("GridSample", "SSDeformableSample")]
+for n in samplers:
+    for i, name in enumerate(n.input):
+        p = producer0.get(name)
+        if p is None or p.op_type != "Reshape" or p.input[0] not in slice_out:
+            continue
+        k = slice_out[p.input[0]]
+        old_views.add(p.name)
+        if native:
+            assert n.op_type == "SSDeformableSample"
+            n.input[i] = maps[k]
+            for a in n.attribute:
+                if a.name == "plugin_version":
+                    a.s = b"2"
+        else:
+            n.input[i] = views[k]
+        replaced += 1
+layers = list(range(len([n for n in samplers if n.op_type == "SSDeformableSample"]) or len(samplers) // 3))
 assert replaced == 3 * len(layers), replaced
 # the remaining users of each slice only read its shape [B, heads, 32, L_k]; give them the same
 # shape from a view of the map
@@ -76,7 +80,6 @@ HEADS = 8
 g.initializer.append(numpy_helper.from_array(np.array([0, HEADS, HEAD_DIM, -1], dtype=np.int64), "ss_value_flat_shape"))
 for k, x in enumerate(maps):
     out = by_name[slices[k]].output[0]
-    old_views = {by_name[f"/model/decoder/decoder/layers.{l}/cross_attn/Reshape_{3 + k}"].name for l in layers}
     users = [n for n in nodes if out in n.input and n.name not in old_views]
     assert all(n.op_type == "Shape" for n in users), [n.op_type for n in users]
     v4 = f"ss_value_view4_{k}"  # [B, 256, h, w] -> [B, heads, 32, h*w], same shape as the slice

@@ -153,6 +153,8 @@ def main():
         config.set_flag(trt.BuilderFlag.EXCLUDE_LEAN_RUNTIME)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, args.workspace_gb << 30)
     config.builder_optimization_level = args.optimization_level
+    if os.environ.get("DETAILED") == "1":  # keep per-layer information for the engine inspector
+        config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("TensorRT did not build a compatible engine")

@@ -30,6 +30,9 @@ for line in open(sys.argv[1], "rb").read().decode().splitlines()[1:]:
 json.dump(ranges, open(sys.argv[2], "w"))
 print("calibrated tensors:", len(ranges))
 PYEOF
+if [ -n "${QLIST:-}" ]; then  # only the tensors the QAT simulated (make_qlist.py names) may be INT8
+  $PY $T/filter_ranges.py $tmp/ranges.json $QLIST ${QLAYERS:-} ${QLAYERS:+$tmp/view.onnx}
+fi
 [ -n "${KEEP_RANGES:-}" ] && cp $tmp/ranges.json $KEEP_RANGES
 run --model $tmp/view.onnx --output $OUT --optimization-level ${3:-5} --tensor-ranges $tmp/ranges.json
 echo "Built $OUT"

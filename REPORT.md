@@ -6,10 +6,10 @@
 
 | 指标 | 官方基线 | 本方案 |
 | --- | --- | --- |
-| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，3 次中位数） | — | **0.066 s** |
-| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.19 s |
-| 参考集 AP50 | 0.7935 | 0.7874（基线的 99.2%） |
-| 验证集 AP50 | 0.9170 | 0.9071（基线的 98.9%，正式 worker 实测，`ss_tools/worker_val.sh`） |
+| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，3 次中位数） | — | **0.060 s** |
+| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.18 s |
+| 参考集 AP50 | 0.7935 | 0.7922（基线的 99.8%） |
+| 验证集 AP50 | 0.9170 | 0.9020（基线的 98.4%，正式 worker 实测，`ss_tools/worker_val.sh`） |
 
 输出文件只打开一次，写完全部结果后关闭，之后不再访问；程序退出码为 0。
 
@@ -31,7 +31,7 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
    DC 差分按分量并行前缀和。与 libjpeg 的系数逐个相同（200 张参考图 0 差异）。
 3. **GPU 预处理**（`ss_coef.cu`）：libjpeg-turbo ISLOW 反量化 + IDCT、h2v2 fancy upsampling、YCbCr→RGB、
    PIL BILINEAR（含抗锯齿）resize 到 576，全部整数运算，与“PIL 解码 + torchvision Resize”逐像素一致。
-4. **TensorRT FP16**：RT-DETRv4-S（基线权重，BN 融合），输入 576，解码器从 encoder top-k 中选
+4. **TensorRT INT8/FP16**：RT-DETRv4-S（结构不变；backbone 与 encoder 经 INT8 量化感知训练，见第 6 节），输入 576，解码器从 encoder top-k 中选
    150 个 query（`learn_query_content=False`，该数量是推理期参数），只用前 2 个 decoder 层输出
    （`eval_idx=1`：各层都有深度监督训练、形状相同，推理时剪去第 3 层，权重不变），后处理在图内，
    每张图每类输出前 100 个框（与 COCO 评测 `maxDets=100` 一致），CUDA graph 执行。
@@ -62,6 +62,8 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | Huffman 同步：状态改变的线程继续解后续段（每块 8 趟即收敛，原需 >12 趟）；stream 优先级；合成 meta 预热 | 0.069 s（GPU 上 Huffman 少约 1 ms） |
 | decoder 只用前 2 层（参考集 0.7869，val 0.9069） | 0.067 s |
 | meta 专用解析（异常输入回退 nlohmann，0.55 → 0.15 ms）；最后一批由常驻线程分段格式化（0.68 → 0.47 ms）；第一组 8 张；引擎多次构建取最快 | 0.066 s |
+| resize 两个 pass 用 192 线程块；颜色转换内联计算 | 0.066 s |
+| backbone + encoder INT8（TensorRT 隐式量化，按引擎实际 INT8 位置做 QAT，见第 6 节），每批 2.23 → 2.01 ms | 0.060 s |
 
 官方脚本计时包含进程退出。该服务器上任何 CUDA 进程退出都要约 0.07–0.1 s（驱动经 GSP 释放上下文资源，
 锁页内存约 0.4 ms/MB）。按 close 口径优化后 worker 使用 4 条硬件队列（close 时刻与 8 条相同、比 1 条快约
@@ -128,3 +130,25 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 deformable 采样插件、libjpeg-turbo）；引擎 `model_lean.engine` 由 `bash ss_tools/build_engine.sh OUT`
 构建（576 输入、150 query、前 2 个 decoder 层、deformable 融合 + 特征图视图改写、optimization level 5；
 导出与插件工具在 `~/cands/fp16_576`）。
+
+## 6. INT8 量化感知训练（采用）
+
+TensorRT 显式 Q/DQ 在本模型上无论怎样放置都慢于 FP16（2.5–3.1 ms/批），只有隐式量化（每个张量给范围，
+由 TensorRT 自行选择各层精度）能快到约 2.0 ms/批。隐式量化的难点是不知道 TensorRT 实际在哪些张量上用 INT8，
+早期按“模块输出”或“所有运算”模拟的 QAT 在 PyTorch 中精度达标，引擎里却只剩参考集 0.58–0.66。做法：
+
+1. 用 `DETAILED` 构建引擎，`ss_tools/inspect_engine.py` 读出每个融合层的输入输出数据类型，
+   `ss_tools/make_qlist.py` 得到真正以 INT8 存储的张量（约 90 个融合层边界张量，另有少数仅为某些卷积单独量化的张量）
+   及以 INT8 运行的卷积，换算成 PyTorch 的“模块路径 + 运算类型 + 序号”。
+2. `ss_tools/qat_qdq.py`（`QPLACE=list`）：TorchFunctionMode 拦截 backbone/encoder 的运算，只在这些位置做
+   per-tensor INT8 fake-quant（范围 = 训练集 256 张图上的 max，与 TensorRT min/max 校准一致，训练中定期重算），
+   这些卷积的权重按输出通道量化；以原模型的 encoder 输出为目标在训练集上蒸馏（无标注），lr 1e-5，8 epoch。
+   模拟与引擎实测一致（例如模拟 0.596 / 引擎 0.579）。
+3. TensorRT 的 INT8 位置会随权重变化，训练时用最近几次引擎位置的并集（`ss_tools/int8/qlist_union.json`），
+   引擎实际位置都落在并集内。
+4. 构建：`QPLACE=list QLIST=ss_tools/int8/qlist_union.json python ss_tools/qat_qdq.py weights/qat_int8_e8.pth 8 1e-5`
+   训练，`INT8_AIFI=1 bash ss_tools/build_qatf_engine.sh weights/qat_int8_e8.pth OUT.engine 5`（导出浮点图 →
+   在插件融合前的图上做 TensorRT min/max 校准（训练集 256 张，非版本兼容构建，只取校准缓存）→ 版本兼容 lean 引擎）。
+
+所有校准与训练只用训练集；验证集与参考集只用于最终评估。按验证集挑选检查点的版本（参考集 0.8021、
+验证集 0.9004、0.0575 s）未采用，采用的是训练结束时的权重。
