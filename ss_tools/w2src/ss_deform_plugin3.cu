@@ -55,6 +55,58 @@ __global__ void fused_i8(Level l0, Level l1, Level l2, const __half* weights, __
   output[(int64_t(n) * kBlock + c) * qcount + q] = __float2half_rn(sum);
 }
 
+// Four channels per thread (SS_DEFORM_X4, default): the sampling position, bilinear weights and attention weight
+// of a point are computed once for four channels, and the INT8 taps are 4-byte loads. Each channel is
+// accumulated with exactly the same operations in the same order as in fused_i8.
+__device__ __forceinline__ void level_sum4(const Level& L, const __half* weights, int n, int q, int c0, int qcount, int total,
+                                           int offset, float acc[4]) {
+  float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const int64_t base = int64_t(n) * L.h * L.w;
+  for (int p = 0; p < L.p; ++p) {
+    int64_t gi = ((int64_t(n) * qcount + q) * L.p + p) * 2;
+    float x = ((__half2float(L.g[gi]) + 1.0f) * L.w - 1.0f) * 0.5f;
+    float y = ((__half2float(L.g[gi + 1]) + 1.0f) * L.h - 1.0f) * 0.5f;
+    if (!isfinite(x) || !isfinite(y) || x <= -1.0f || x >= float(L.w) || y <= -1.0f || y >= float(L.h)) continue;
+    int x0 = int(floorf(x)), y0 = int(floorf(y)), x1 = x0 + 1, y1 = y0 + 1;
+    float dx = x - x0, dy = y - y0;
+    float t00[4], t01[4], t10[4], t11[4];
+    auto at4 = [&](int yy, int xx, float out[4]) {
+      if (!(yy >= 0 && yy < L.h && xx >= 0 && xx < L.w)) { out[0] = out[1] = out[2] = out[3] = 0.0f; return; }
+      if (L.half) {
+        const __half* hp = static_cast<const __half*>(L.v);
+        for (int k = 0; k < 4; ++k) out[k] = __half2float(hp[((int64_t(n) * kBlock + c0 + k) * L.h + yy) * L.w + xx]);
+      } else {
+        const char4 v = *reinterpret_cast<const char4*>(static_cast<const int8_t*>(L.v) + (base + int64_t(yy) * L.w + xx) * kBlock + c0);
+        out[0] = float(v.x); out[1] = float(v.y); out[2] = float(v.z); out[3] = float(v.w);
+      }
+    };
+    at4(y0, x0, t00); at4(y0, x1, t01); at4(y1, x0, t10); at4(y1, x1, t11);
+    const float wgt = __half2float(weights[(int64_t(n) * qcount + q) * total + offset + p]);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float s = t00[k] * (1 - dx) * (1 - dy) + t01[k] * dx * (1 - dy) + t10[k] * (1 - dx) * dy + t11[k] * dx * dy;
+      a[k] += s * wgt;
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) acc[k] = a[k] * L.scale;
+}
+
+__global__ void fused_i8x4(Level l0, Level l1, Level l2, const __half* weights, __half* output, int n_total, int qcount) {
+  int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= int64_t(n_total) * qcount * (kBlock / 4)) return;
+  const int c0 = int(i & 7) * 4;
+  const int64_t r = i >> 3;
+  const int q = int(r % qcount), n = int(r / qcount);
+  const int total = l0.p + l1.p + l2.p;
+  float s0[4], s1[4], s2[4];
+  level_sum4(l0, weights, n, q, c0, qcount, total, 0, s0);
+  level_sum4(l1, weights, n, q, c0, qcount, total, l0.p, s1);
+  level_sum4(l2, weights, n, q, c0, qcount, total, l0.p + l1.p, s2);
+#pragma unroll
+  for (int k = 0; k < 4; ++k) output[(int64_t(n) * kBlock + c0 + k) * qcount + q] = __float2half_rn(s0[k] + s1[k] + s2[k]);
+}
+
 class DeformPlugin3 final : public IPluginV2DynamicExt {
  public:
   char const* getPluginType() const noexcept override { return kName; }
@@ -108,9 +160,18 @@ class DeformPlugin3 final : public IPluginV2DynamicExt {
     }
     auto const& a = in[6].dims;
     if (a.d[0] != n_total || a.d[1] != 1 || a.d[2] != queries || a.d[3] != total) return 1;
+#ifndef SS_DEFORM_X4
+#define SS_DEFORM_X4 1
+#endif
+#if SS_DEFORM_X4
+    int64_t count = int64_t(n_total) * queries * (kBlock / 4);
+    fused_i8x4<<<int((count + 255) / 256), 256, 0, stream>>>(L[0], L[1], L[2], static_cast<const __half*>(inputs[6]),
+                                                             static_cast<__half*>(outputs[0]), n_total, queries);
+#else
     int64_t count = int64_t(n_total) * queries * kBlock;
     fused_i8<<<int((count + 255) / 256), 256, 0, stream>>>(L[0], L[1], L[2], static_cast<const __half*>(inputs[6]),
                                                            static_cast<__half*>(outputs[0]), n_total, queries);
+#endif
     return cudaPeekAtLastError() == cudaSuccess ? 0 : 1;
   }
   float scale_[3] = {0, 0, 0};
