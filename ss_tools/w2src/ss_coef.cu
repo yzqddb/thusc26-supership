@@ -27,8 +27,21 @@ __global__ void ss_coef_idct(const uint8_t* const* inputs, const SSResizeInfo* i
   if (k < nY) { comp = 0; bw = S / 8; idx = k; }
   else if (k < nY + nC) { comp = 1; bw = S / 16; idx = k - nY; }
   else { comp = 2; bw = S / 16; idx = k - nY - nC; }
+#ifndef SS_IDCT_VEC
+#define SS_IDCT_VEC 1
+#endif
+#if SS_IDCT_VEC
+  short in[64], q[64];
+  {
+    const uint4* src = reinterpret_cast<const uint4*>(base + 256 + (long long)k * 64);
+    const uint4* qs = reinterpret_cast<const uint4*>(base + 64 + comp * 64);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) { reinterpret_cast<uint4*>(in)[v] = src[v]; reinterpret_cast<uint4*>(q)[v] = __ldg(qs + v); }
+  }
+#else
   const short* q = base + 64 + comp * 64;
   const short* in = base + 256 + (long long)k * 64;
+#endif
   int ws[64];
   for (int c = 0; c < 8; c++) {
     long long z1, z2, z3, z4, z5, t0, t1, t2, t3, t10, t11, t12, t13;
@@ -69,10 +82,20 @@ __global__ void ss_coef_idct(const uint8_t* const* inputs, const SSResizeInfo* i
     z3 += z5; z4 += z5; t0 += z1 + z3; t1 += z2 + z4; t2 += z2 + z3; t3 += z1 + z4;
     const int sh = CONST_BITS + PASS1_BITS + 3;
     uint8_t* o = plane + size_t(by * 8 + r) * pw + bx * 8;
+#if SS_IDCT_VEC
+    uchar4 lo4, hi4;
+    lo4.x = range_limit(DESCALE(t10 + t3, sh)); hi4.w = range_limit(DESCALE(t10 - t3, sh));
+    lo4.y = range_limit(DESCALE(t11 + t2, sh)); hi4.z = range_limit(DESCALE(t11 - t2, sh));
+    lo4.z = range_limit(DESCALE(t12 + t1, sh)); hi4.y = range_limit(DESCALE(t12 - t1, sh));
+    lo4.w = range_limit(DESCALE(t13 + t0, sh)); hi4.x = range_limit(DESCALE(t13 - t0, sh));
+    uint2 pk; pk.x = *reinterpret_cast<unsigned*>(&lo4); pk.y = *reinterpret_cast<unsigned*>(&hi4);
+    *reinterpret_cast<uint2*>(o) = pk;
+#else
     o[0] = range_limit(DESCALE(t10 + t3, sh)); o[7] = range_limit(DESCALE(t10 - t3, sh));
     o[1] = range_limit(DESCALE(t11 + t2, sh)); o[6] = range_limit(DESCALE(t11 - t2, sh));
     o[2] = range_limit(DESCALE(t12 + t1, sh)); o[5] = range_limit(DESCALE(t12 - t1, sh));
     o[3] = range_limit(DESCALE(t13 + t0, sh)); o[4] = range_limit(DESCALE(t13 - t0, sh));
+#endif
   }
 }
 
@@ -180,7 +203,7 @@ __global__ void __launch_bounds__(SS_PREP_BLOCK) ss_coef_hpass2(const SSResizeIn
   const int n = hi - lo + 1;
   const int jlo = max(0, (lo >> 1) - 1), jhi = min(hw - 1, (hi >> 1) + 1), nc = jhi - jlo + 1;
   __shared__ short cs[R][2][SS_HP2_SPAN / 2 + 4];      // [row][Cb, Cr][column]: 3 * nearer chroma row + farther row
-  __shared__ uint8_t sr[R][SS_HP2_SPAN], sg[R][SS_HP2_SPAN], sb[R][SS_HP2_SPAN];
+  __shared__ uchar4 srgb[R][SS_HP2_SPAN];
   for (int k = threadIdx.x; k < R * nc; k += blockDim.x) {
     const int r = k / nc, kk = k - r * nc, j = jlo + kk, Y = y0 + r, ci = Y >> 1;
     const int far = (Y & 1) ? min(ci + 1, hw - 1) : max(ci - 1, 0);
@@ -188,22 +211,33 @@ __global__ void __launch_bounds__(SS_PREP_BLOCK) ss_coef_hpass2(const SSResizeIn
     cs[r][1][kk] = (short)(3 * Vp[ci * hw + j] + Vp[far * hw + j]);
   }
   __syncthreads();
-  for (int k = threadIdx.x; k < R * n; k += blockDim.x) {
-    const int r = k / n, i = k - r * n, sx = lo + i, j = sx >> 1;
-    const int yy = Yp[(y0 + r) * S + sx];
-    int cb, cr;
+  const int lo4 = lo & ~3, n4 = (hi - lo4 + 4) >> 2;          // groups of four columns starting at lo4
+  for (int k = threadIdx.x; k < R * n4; k += blockDim.x) {
+    const int r = k / n4, g = k - r * n4, sx0 = lo4 + 4 * g;
+    const uchar4 y4 = *reinterpret_cast<const uchar4*>(Yp + (y0 + r) * S + sx0);
     const short* cu = cs[r][0]; const short* cv = cs[r][1];
-    if ((sx & 1) == 0) {
-      const int jm = max(j - 1, 0) - jlo;
-      cb = (3 * cu[j - jlo] + cu[jm] + 8) >> 4; cr = (3 * cv[j - jlo] + cv[jm] + 8) >> 4;
-    } else {
-      const int jp = min(j + 1, hw - 1) - jlo;
-      cb = (3 * cu[j - jlo] + cu[jp] + 7) >> 4; cr = (3 * cv[j - jlo] + cv[jp] + 7) >> 4;
+    const int yv[4] = {y4.x, y4.y, y4.z, y4.w};
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int sx = sx0 + e, i = sx - lo;
+      if (i < 0 || i >= n) continue;
+      const int j = sx >> 1;
+      int cb, cr;
+      if ((sx & 1) == 0) {
+        const int jm = max(j - 1, 0) - jlo;
+        cb = (3 * cu[j - jlo] + cu[jm] + 8) >> 4; cr = (3 * cv[j - jlo] + cv[jm] + 8) >> 4;
+      } else {
+        const int jp = min(j + 1, hw - 1) - jlo;
+        cb = (3 * cu[j - jlo] + cu[jp] + 7) >> 4; cr = (3 * cv[j - jlo] + cv[jp] + 7) >> 4;
+      }
+      const int xcr = cr - 128, xcb = cb - 128, yy = yv[e];
+      uchar4 px;
+      px.x = (uint8_t)min(max(yy + ((91881 * xcr + 32768) >> 16), 0), 255);
+      px.y = (uint8_t)min(max(yy + (((-22554 * xcb + 32768) + (-46802 * xcr)) >> 16), 0), 255);
+      px.z = (uint8_t)min(max(yy + ((116130 * xcb + 32768) >> 16), 0), 255);
+      px.w = 0;
+      srgb[r][i] = px;
     }
-    const int xcr = cr - 128, xcb = cb - 128;
-    sr[r][i] = (uint8_t)min(max(yy + ((91881 * xcr + 32768) >> 16), 0), 255);
-    sg[r][i] = (uint8_t)min(max(yy + (((-22554 * xcb + 32768) + (-46802 * xcr)) >> 16), 0), 255);
-    sb[r][i] = (uint8_t)min(max(yy + ((116130 * xcb + 32768) >> 16), 0), 255);
   }
   __syncthreads();
   if (x >= OUT) return;
@@ -213,7 +247,7 @@ __global__ void __launch_bounds__(SS_PREP_BLOCK) ss_coef_hpass2(const SSResizeIn
   for (int t = 0; t < taps; t++) {
     const int i = hidx[x * taps + t] - lo, k = hk[x * taps + t];
 #pragma unroll
-    for (int r = 0; r < R; ++r) { a[r][0] += sr[r][i] * k; a[r][1] += sg[r][i] * k; a[r][2] += sb[r][i] * k; }
+    for (int r = 0; r < R; ++r) { const uchar4 px = srgb[r][i]; a[r][0] += px.x * k; a[r][1] += px.y * k; a[r][2] += px.z * k; }
   }
   const size_t plane = size_t(S) * OUT;
 #pragma unroll
@@ -245,6 +279,40 @@ __global__ void ss_coef_vpass(const SSResizeInfo* info, const uint8_t* inter, co
   dst[2 * area] = (uint8_t)min(max(a2 >> 22, 0), 255);
 }
 
+#ifndef SS_VPASS_VEC
+#define SS_VPASS_VEC 1
+#endif
+__global__ void ss_coef_vpass4(const SSResizeInfo* info, const uint8_t* inter, const int* vidx, const int* vk, uint8_t* out) {
+  constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS;
+  const int x4 = blockIdx.x * blockDim.x + threadIdx.x, yo = blockIdx.y, b = blockIdx.z;
+  if (x4 * 4 >= OUT || info[b].already_chw != 2) return;
+  const size_t plane = size_t(S) * OUT;
+  const uint8_t* base = inter + size_t(b) * 3 * plane + x4 * 4;
+  int a[3][4];
+#pragma unroll
+  for (int c = 0; c < 3; ++c)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) a[c][e] = 1 << 21;
+#pragma unroll
+  for (int t = 0; t < taps; t++) {
+    const int sy = vidx[yo * taps + t], k = vk[yo * taps + t];
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+      const uchar4 v = *reinterpret_cast<const uchar4*>(base + c * plane + size_t(sy) * OUT);
+      a[c][0] += v.x * k; a[c][1] += v.y * k; a[c][2] += v.z * k; a[c][3] += v.w * k;
+    }
+  }
+  constexpr size_t area = size_t(OUT) * OUT;
+  uint8_t* dst = out + size_t(b) * 3 * area + size_t(yo) * OUT + x4 * 4;
+#pragma unroll
+  for (int c = 0; c < 3; ++c) {
+    uchar4 r;
+    r.x = (uint8_t)min(max(a[c][0] >> 22, 0), 255); r.y = (uint8_t)min(max(a[c][1] >> 22, 0), 255);
+    r.z = (uint8_t)min(max(a[c][2] >> 22, 0), 255); r.w = (uint8_t)min(max(a[c][3] >> 22, 0), 255);
+    *reinterpret_cast<uchar4*>(dst + c * area) = r;
+  }
+}
+
 extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* output, const SSResizeInfo* info,
                                       const SSCoefTables* t, cudaStream_t stream) {
   constexpr int S = SS_COEF_EDGE, per = (S / 8) * (S / 8) + 2 * (S / 16) * (S / 16);
@@ -257,7 +325,12 @@ extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* out
 #else
   ss_coef_hpass<<<gh, block, 0, stream>>>(info, t->yuv, t->idx, t->kk, t->tab, t->inter);
 #endif
+#if SS_VPASS_VEC
+  static_assert(SS_SIZE % 4 == 0, "vertical pass works on groups of four columns");
+  ss_coef_vpass4<<<dim3((SS_SIZE / 4 + 143) / 144, SS_SIZE, SS_BATCH), 144, 0, stream>>>(info, t->inter, t->idx, t->kk, output);
+#else
   ss_coef_vpass<<<gv, block, 0, stream>>>(info, t->inter, t->idx, t->kk, output);
+#endif
   return cudaGetLastError();
 }
 
