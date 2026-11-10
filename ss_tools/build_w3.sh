@@ -1,7 +1,7 @@
 #!/bin/bash
 # C++ worker = validated-int8-640 candidate + warm-up/fast exit (patch_w2) + coefficient path (patch_coef).
 set -e
-CUDA_HOME=/usr/local/cuda-12.8
+CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.8}
 SRC=${SRC:-$HOME/cands/candidates/validated-int8-640}
 OUTDIR=${OUTDIR:-$HOME/cands/w3}
 T=$HOME/supership/ss_tools
