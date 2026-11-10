@@ -22,11 +22,14 @@ python3 $T/patch_passes.py
 python3 $T/patch_metawarm.py
 python3 $T/patch_prio.py
 python3 $T/patch_first.py
+python3 $T/patch_second.py
 python3 $T/patch_tail.py
 python3 $T/patch_fastio.py
+[ "${SPINPOOL:-0}" = 1 ] && python3 $T/patch_spinpool.py
 [ "${TRACE:-0}" = 1 ] && python3 $T/patch_trace.py
 [ "${MARKS2:-0}" = 1 ] && python3 $T/patch_marks2.py
 [ "${PREPTIME:-0}" = 1 ] && python3 $T/patch_preptime.py
+[ "${MARKS3:-0}" = 1 ] && python3 $T/patch_marks3.py
 sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
 cd ..
 cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12
