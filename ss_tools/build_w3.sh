@@ -26,7 +26,7 @@ python3 $T/patch_second.py
 python3 $T/patch_tail.py
 python3 $T/patch_fastio.py
 python3 $T/patch_presync.py
-[ "${SPINPOOL:-0}" = 1 ] && python3 $T/patch_spinpool.py
+[ "${SPINPOOL:-0}" = 1 ] && python3 $T/patch_spinpool.py && python3 $T/patch_spin_block.py
 [ "${TRACE:-0}" = 1 ] && python3 $T/patch_trace.py
 [ "${MARKS2:-0}" = 1 ] && python3 $T/patch_marks2.py
 [ "${PREPTIME:-0}" = 1 ] && python3 $T/patch_preptime.py

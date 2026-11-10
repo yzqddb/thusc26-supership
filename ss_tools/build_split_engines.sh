@@ -1,7 +1,8 @@
 #!/bin/bash
 # Split engines from a QAT checkpoint: build_split_engines.sh CKPT OUTDIR [G]
 #   OUTDIR/model_lean.engine  A: images -> encoder maps + selected queries / anchors (batch 8, INT8 backbone + encoder)
-#   OUTDIR/model_b.engine     B: decoder layers, heads, postprocessing at batch 8*G (FP16)
+#   OUTDIR/model_b.engine     B: decoder layers, heads, postprocessing at batch 8*G (FP16), on the first B_QUERIES (120)
+#                             of the SS_NUM_QUERIES (150) queries A selects
 #   OUTDIR/model_b8.engine    B at batch 8 (a last group of one batch)
 # The two larger encoder maps cross the engine boundary as INT8 in TensorRT's 32-channel block layout (read
 # directly by sampling plugin version 3); the smallest map stays FP16, as in the QAT placement.
@@ -19,13 +20,21 @@ tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT
 mkdir -p $OUT; cd $HOME/supership
 run() { $PY -c "import ctypes,runpy,sys; ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); runpy.run_path(sys.argv.pop(1),run_name='__main__')" \
   $SITE/tensorrt_libs/libnvinfer.so.10 $PL $T/build_lean_engine.py --workspace-gb 4 "$@"; }
+# A selects QA = SS_NUM_QUERIES (150) queries; the decoder B uses the first QB = B_QUERIES (120) of them. The top-k
+# is sorted by score, so B's first QB inputs are exactly the top-QB selection of a QB-query model.
+QA=${SS_NUM_QUERIES:-150}; QB=${B_QUERIES:-120}
 for N in 8 $((8 * G)); do
-  QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=${SS_NUM_QUERIES:-150} $PY $T/qat_export.py $CKPT $tmp/orig$N.onnx $N
-  $PY $T/rewrite_deform_onnx.py $tmp/orig$N.onnx $tmp/fused$N.onnx
-  SS_PLUGIN_VERSION=3 $PY $T/rewrite_value_view.py $tmp/fused$N.onnx $tmp/native$N.onnx --native
-  # query projection as a 1x1 convolution on the maps (no token-layout transposes of the maps)
-  $PY $T/rewrite_qsel4.py $tmp/native$N.onnx $tmp/native${N}q.onnx && mv $tmp/native${N}q.onnx $tmp/native$N.onnx
-  $PY $T/split_ab.py $tmp/native$N.onnx $tmp/A$N.onnx $tmp/B$N.onnx
+  for Q in $QA $QB; do
+    [ $Q = $QB ] && [ $N = 8 ] && [ $QA = $QB ] && continue
+    QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=$Q $PY $T/qat_export.py $CKPT $tmp/orig$N.onnx $N
+    $PY $T/rewrite_deform_onnx.py $tmp/orig$N.onnx $tmp/fused$N.onnx
+    SS_PLUGIN_VERSION=3 $PY $T/rewrite_value_view.py $tmp/fused$N.onnx $tmp/native$N.onnx --native
+    # query projection as a 1x1 convolution on the maps (no token-layout transposes of the maps)
+    $PY $T/rewrite_qsel4.py $tmp/native$N.onnx $tmp/native${N}q.onnx && mv $tmp/native${N}q.onnx $tmp/native$N.onnx
+    SS_NUM_QUERIES=$Q $PY $T/split_ab.py $tmp/native$N.onnx $tmp/A${N}_$Q.onnx $tmp/B${N}_$Q.onnx
+  done
+  cp $tmp/A${N}_$QA.onnx $tmp/A$N.onnx
+  if [ $QB = $QA ]; then cp $tmp/B${N}_$QA.onnx $tmp/B$N.onnx; else $PY $T/slice_q.py $tmp/B${N}_$QB.onnx $tmp/B$N.onnx $QA; fi
 done
 if [ -n "${RANGES:-}" ]; then cp $RANGES $tmp/ranges.json; else
   NO_VC=1 CALIB_CACHE_OUT=$tmp/calib.cache run --model $tmp/orig8.onnx --output $tmp/calib.engine --optimization-level ${CAL_LEVEL:-1} --calibrate || true

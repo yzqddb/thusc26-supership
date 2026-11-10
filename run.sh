@@ -48,7 +48,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 # IDCT / upsampling / colour conversion / PIL BILINEAR resize, then TensorRT inference.
 if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1" ] && [ -x "$ROOT/cpp/runtime/supership_worker" ]; then
   export SS_GPU_HUFF="${SS_GPU_HUFF:-1}" SS_GPU_WARM="${SS_GPU_WARM:-1}" SS_FAST_EXIT="${SS_FAST_EXIT:-1}"
-  export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD=0 SS_DECODE_ADAPTIVE=0
+  export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD="${SS_SCORE_THRESHOLD:-0.01}" SS_DECODE_ADAPTIVE=0
   # C++ worker: Huffman decode, preprocessing and inference run on separate streams; with a single
   # hardware queue they would execute in submission order instead of overlapping (4 queues: same
   # speed as 8 up to the output close, less driver teardown at exit).
