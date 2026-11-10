@@ -6,10 +6,10 @@
 
 | 指标 | 官方基线 | 本方案 |
 | --- | --- | --- |
-| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，5 次中位数） | — | **0.058 s**（0.0576） |
+| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，5 次中位数） | — | **0.056 s**（0.0555） |
 | `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.18 s |
-| 参考集 AP50 | 0.7935 | 0.7948（基线的 100.2%） |
-| 验证集 AP50 | 0.9170 | 0.8999（基线的 98.1%，正式 worker 实测，`ss_tools/worker_val.sh`） |
+| 参考集 AP50 | 0.7935 | 0.7824（基线的 98.6%） |
+| 验证集 AP50 | 0.9170 | 0.8996（基线的 98.1%，正式 worker 实测，`ss_tools/worker_val.sh`） |
 
 输出文件只打开一次，写完全部结果后关闭，之后不再访问；程序退出码为 0。
 
@@ -39,6 +39,14 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
    `[B·8, 32, h, w]` 视图，去掉 D-FINE 中“展平→拼接→拆头→转置→切片”这串恒等变换（onnxruntime 上输出逐位相同）。
    Huffman 解码（低优先级 stream）、预处理（单独 stream）与推理（高优先级 stream）重叠，
    需要 `CUDA_DEVICE_MAX_CONNECTIONS>1`，否则各 stream 在一条硬件队列里按提交顺序串行。
+   **拆分推理**（`ss_tools/patch_split.py`，`ss_tools/split_ab.py`）：模型按原计算顺序分成两个引擎。
+   A（batch 8，INT8 backbone + encoder）：图像 → 三个 encoder 特征图 + top-k 选出的 query 向量与 anchor；
+   B（FP16）：decoder 两层、检测头与后处理。decoder 是一长串很小的 kernel，耗时几乎不随 batch 变化
+   （batch 8 一次 0.33 ms，batch 32 一次 0.58 ms），所以 A 每 8 张跑一次，B 每 4 批（32 张）跑一次；
+   最后不足一组且只有一批时用 batch 8 的 B。A 的输出直接写进 B 的输入缓冲的对应位置（每个位置一个捕获好的
+   CUDA graph），两个较大的特征图以 INT8（TensorRT 的 32 通道分块布局）原样跨过引擎边界，由采样插件
+   版本 3（`ss_tools/w2src/ss_deform_plugin3.cu`）直接读取，最小的特征图保持 FP16（与量化训练的 INT8 位置一致）。
+   每张图的计算内容不变；同一张图经 batch 8 与 batch 32 的 B 得到的分数相差不超过 5e-4（`ss_tools/subset_test.py`）。
 5. **C 格式化 JSON**，单次打开、写入、关闭（不 `fsync`：规则只要求写完并关闭，关闭后内容即对读取方完整可见；
    `SS_FSYNC=1` 可恢复刷盘），之后立即正常退出（`_exit(0)`）。
 
@@ -65,6 +73,7 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | resize 两个 pass 用 192 线程块；颜色转换内联计算 | 0.066 s |
 | backbone + encoder INT8（TensorRT 隐式量化，按引擎实际 INT8 位置做 QAT，见第 6 节），每批 2.23 → 2.01 ms | 0.060 s |
 | 同一 QAT 权重重复构建 INT8 引擎（TensorRT 选到的实现不同），取 INT8 位置全在训练并集内的最快一个，每批 1.96 → 1.89 ms | 0.058 s |
+| 拆成两个引擎：encoder 部分每 8 张一次（1.61 ms），decoder 每 32 张一次（0.58 ms），特征图以 INT8 跨引擎边界；TensorRT 总时间 25×1.90 = 47.7 ms → 25×1.61 + 6×0.58 + 0.33 = 44.1 ms | 0.056 s |
 
 官方脚本计时包含进程退出。该服务器上任何 CUDA 进程退出都要约 0.07–0.1 s（驱动经 GSP 释放上下文资源，
 锁页内存约 0.4 ms/MB）。按 close 口径优化后 worker 使用 4 条硬件队列（close 时刻与 8 条相同、比 1 条快约
@@ -116,6 +125,16 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 | INT8 PTQ（TensorRT 隐式量化，训练集 256 张校准，backbone+encoder；仅卷积或全部层；entropy / minmax） | 仅卷积快 15%，全部快 28% | 最好为仅卷积 minmax：val 0.857，参考集 0.711（89.6%），远低于门槛 |
 | INT8 QAT（`ss_tools/qat.py`：BN 折叠，backbone+encoder 91 个卷积按通道/按张量 INT8 fake-quant，以 FP 模型 encoder 输出为目标在训练集上蒸馏，无标注） | PyTorch 中精度：6 epoch 参考集 0.7972、val 0.9029（2 epoch 0.8056 / 0.9007） | TensorRT 不提速：显式 Q/DQ 3.49 ms/批（单独的量化 kernel、depthwise/小卷积 INT8 更慢），只量化重卷积 2.57、只量化 encoder 2.33；QAT 范围 + 隐式 INT8 2.3–2.6 ms/批（非版本兼容构建；隐式校准与版本兼容构建不能同时使用），均不快于 FP16 的 2.22 |
 | backbone+encoder 全部运算 INT8（隐式量化；`qat_full.py` / `qat_full2.py` QAT，`build_qatf_engine.sh`：先在插件融合前的图上做 TensorRT min/max 校准，再把范围用于版本兼容引擎） | 1.95–1.98 ms/批，端到端 0.059 s | TensorRT 实测精度远低于 PyTorch 模拟：模块级 QAT 模拟参考集 0.794 → 引擎 0.656；逐运算 QAT 模拟（每个张量都量化，比 TensorRT 更严）0.776 → 引擎 0.579（val 0.788）。不排除 AIFI 时更快但同样不达标；原因未定位 |
+| JPEG 缩小解码（libjpeg 5/8、3/4、7/8 比例解码后再 resize 到 576） | 预处理更省 | 参考集 0.7808 / 0.7791 / 0.7863（全尺寸解码 0.7948），余量不足 |
+| 544 / 512 输入 + INT8，以 640 输入的浮点模型特征（缩放到学生网格）为目标蒸馏 8 epoch（`ss_tools/qat_res.py`） | — | 544：参考集 0.750、val 0.866，比不训练（0.768 / 0.896）更差 |
+| 查询选择直接在特征图上做（1×1 卷积 + 通道归一化，去掉 [B,256,h,w]→[B,hw,256] 转置；onnxruntime 等价） | 子图不变快（约 199 对 159 µs）；合并成 [B,256,L] 再归一化的版本整引擎 2.13 ms/批 | 通道维归一化在该布局下很慢 |
+| encoder Split 改为零填充的加宽卷积、Concat 直接读块输入，并把同一 Concat 的各输入统一成一个 INT8 范围（`rewrite_widen.py`、`tie_ranges.py`） | 引擎 1.903 → 1.879 ms/批，拼接拷贝消失 | 未重训时 val 0.8982（低于门槛）；按统一范围再做 4 epoch QAT 后模拟参考集 0.7703，低于门槛 |
+| HGNetv2 的 LAB（scale·relu(x)+bias）折入卷积 + Clip、stem 的 Pad 折入卷积与池化（onnxruntime 等价） | stem 子图 0.456 → 0.580 ms | 更慢 |
+| 上采样（nearest 2×）改为 depthwise 反卷积 | 该层 44 → 126 µs | 更慢 |
+| 强制 stem3 / stem2b 用 INT8（`FORCE_INT8`） | stem 子图 0.387–0.410（不强制）对 0.419–0.465 ms | 更慢；逐层 profiler 的单层数字与实际计时不一致，不能单独作为依据 |
+| decoder 每 64 张一次（`SPLIT_G=8`） | B 一次 1.07 ms，合计只比每 32 张少 0.26 ms；端到端 0.0570–0.0573 s | 不如每 32 张（0.0556–0.0566 s） |
+| CPU 做 Huffman 同步（`patch_presync.py`，`SS_SYNC_FROM`：准备线程顺序走一遍熵编码数据、记录每段起始状态，GPU 省掉同步趟，输出逐字节相同） | 每 3 组用一次：快 0–1 ms；全部使用：61–66 ms | CPU 每张 1.6–2.0 ms（4 张交错），10 核全忙时再慢约 28%，跟不上 GPU；默认关闭 |
+| 诊断：GPU Huffman 只解 1% 的段（输出错误，仅看时间） | 0.0537 s | Huffman kernel 共占约 4.1 ms 端到端时间 |
 
 参考集与隐藏测试集来自同一测试池（均为 1024×1024），验证集图像更小（多为 930×930），
 压缩方案在参考集上的精度损失明显更大，因此选模型同时要求验证集与参考集都不低于基线的 98%。
@@ -132,8 +151,11 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 - libjpeg-turbo 3.1.3：`runtime/lib/libturbojpeg.so.0`、`libjpeg.so.8`，头文件在 `runtime/include`
 - TensorRT 10.7 头文件：`runtime/include/trt`（NVIDIA/TensorRT v10.7.0）
 
-构建：`bash ss_tools/build_final.sh`（生成 `cpp/runtime/`：worker、TensorRT lean 运行库、
-deformable 采样插件、libjpeg-turbo）；引擎 `model_lean.engine` 由 `bash ss_tools/build_engine.sh OUT`
+构建：`bash ss_tools/build_final.sh`（生成 `cpp/runtime/`：worker（`SPLIT_G=4`）、TensorRT lean 运行库、
+采样插件、libjpeg-turbo，并从 `~/cands/fp16_576/split` 复制三个引擎与插件库）；三个引擎由
+`bash ss_tools/build_split_engines.sh weights/qat_int8_e8.pth OUTDIR 4` 构建，插件库由
+`bash ss_tools/build_deform_plugin.sh OUT.so` 构建。单引擎版本（`SPLIT_G= bash ss_tools/build_final.sh`）的
+`model_lean.engine` 由 `bash ss_tools/build_engine.sh OUT`
 构建（576 输入、150 query、前 2 个 decoder 层、deformable 融合 + 特征图视图改写、optimization level 5；
 导出与插件工具在 `~/cands/fp16_576`）。
 
@@ -168,3 +190,16 @@ TensorRT 显式 Q/DQ 在本模型上无论怎样放置都慢于 FP16（2.5–3.1
 | rb2 | 1.970 | 0 | 0.0588 s | 0.7968 | 0.9016 |
 | rb3 | 1.934 | 1 | 0.0590 s | 0.7837 | 0.8991 |
 | rb4（采用） | 1.893 | 0 | 0.0576 s | 0.7948 | 0.8999 |
+
+拆分引擎（第 2 节）同样逐次核对。encoder 部分（A）的构建：
+
+| A 的构建 | ms/批 | 并集外张量 | 与 B（0.578 ms / 32 张）组合的 close 时间 | 参考集 | 验证集 |
+| --- | --- | --- | --- | --- | --- |
+| 三个特征图都以 INT8 跨边界 | 1.591 | 1（最小特征图） | 0.0559 s | 0.7953 | 0.8953（低于门槛，未采用） |
+| 最小特征图保持 FP16，第 1 次 | 1.636 | 0 | 0.0572 s | 0.7915 | 0.9007 |
+| 第 2 次 | 1.739 | 0 | 未测 | — | — |
+| 第 3 次（采用） | 1.613 | 0 | 0.0555 s | 0.7824 | 0.8996 |
+| 第 4 次 | 1.605 | 0 | 0.0566 s | 0.7858 | 0.8985（低于门槛，未采用） |
+| 第 5 次 | 1.664 | 0 | 未测 | — | — |
+
+构建脚本现在把每次构建的层计时缓存存为 `ENGINE.tcache`，`TIMING_CACHE_IN` 可用某次构建的计时重建。

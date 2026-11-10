@@ -31,6 +31,44 @@ if PLACE == "list":
     import json as _json
     _q = _json.load(open(os.environ["QLIST"]))
     QL = {"prod": set(map(tuple, _q["tensors"])), "cons": set(map(tuple, _q["consumer"])), "convs": set(_q["convs"])}
+# QTIE=groups.json (tie_ranges.py): lists of ONNX tensor names that share one INT8 range (the largest of
+# the group), as the engine build does for the tensors joined by a Concat. Ranges of group members that
+# are not quantised themselves are still measured, so the shared range is the same as in the build.
+TIE_GROUPS, TIE_TAGS = [], set()
+if os.environ.get("QTIE"):
+    import json as _json, re as _re
+    def _module_path(scope):
+        parts = [x for x in scope.split("/") if x][1:]
+        keep = [x for i, x in enumerate(parts) if not (i + 1 < len(parts) and parts[i + 1].startswith(x + "."))]
+        return ".".join(keep)
+    for _g in _json.load(open(os.environ["QTIE"])):
+        tags = []
+        for name in _g:
+            mm = _re.match(r"^(/model/.*)/([A-Za-z]+)(?:_(\d+))?_output_(\d+)$", name)
+            assert mm, name
+            tags.append((_module_path(mm.group(1)), mm.group(2), int(mm.group(3) or 0), int(mm.group(4))))
+        TIE_GROUPS.append(tags); TIE_TAGS.update(tags)
+
+
+def tie_ranges():
+    for tags in TIE_GROUPS:
+        keys = [pre + "%s|%s|%d|%d" % t for t in tags for pre in ("L:", "C:", "T:")]
+        vals = [AMAX[k] for k in keys if k in AMAX]
+        if not vals:
+            continue
+        top = torch.stack(vals).max()
+        for k in keys:
+            if k in AMAX: AMAX[k] = top
+
+
+def tie_note(t, out):
+    """calibration: range of a tied tensor that is not quantised itself"""
+    if ST["mode"] == "calib" and t in TIE_TAGS and torch.is_tensor(out):
+        k = "T:%s|%s|%d|%d" % t
+        a = AMAX.get(k); v = out.detach().abs().amax()
+        AMAX[k] = v if a is None else torch.maximum(a, v)
+
+
 ONNX_TYPE = {"conv2d": "Conv", "relu": "Relu", "relu_": "Relu", "__mul__": "Mul", "mul": "Mul", "__rmul__": "Mul",
              "__add__": "Add", "add": "Add", "__radd__": "Add", "__iadd__": "Add", "cat": "Concat", "sigmoid": "Sigmoid",
              "silu": "Mul", "interpolate": "Resize", "max_pool2d": "MaxPool", "pad": "Pad", "chunk": "Split", "split": "Split",
@@ -118,6 +156,7 @@ class QMode(TorchFunctionMode):
                 res = []
                 for j, piece in enumerate(out):
                     t = tag + (j,)
+                    tie_note(t, piece)
                     if torch.is_tensor(piece) and t in QL["prod"] and ST["mode"] != "fp":
                         k = "L:%s|%s|%d|%d" % t; QSITES.add(k); piece = self.quant(k, piece)
                     if torch.is_tensor(piece) and t in QL["cons"]:
@@ -138,6 +177,7 @@ class QMode(TorchFunctionMode):
             tag = self.onnx_tag(func)
             if tag is not None:
                 t = tag + (0,)
+                tie_note(t, out)
                 if t in QL["prod"] and ST["mode"] != "fp":
                     k = "L:%s|%s|%d|%d" % t; QSITES.add(k); out = self.quant(k, out)
                 if t in QL["cons"]:
@@ -169,6 +209,7 @@ def calibrate(model, imgs, cal, n=256):
     with torch.no_grad():
         for i in range(0, n, 16):
             run_q(model, imgs[cal[i:i + 16]].cuda().permute(0, 3, 1, 2).float().div(255.0))
+    tie_ranges()
     ST["mode"] = "q" if prev in ("fp", "calib") else prev
 
 
@@ -231,6 +272,8 @@ def main():
     model, post, nf = qat.build()
     teacher = copy.deepcopy(model).eval()
     for p in teacher.parameters(): p.requires_grad_(False)
+    if os.environ.get("QINIT"):  # start from an earlier QAT checkpoint; the teacher stays the FP baseline
+        model.load_state_dict(torch.load(os.environ["QINIT"], map_location="cuda")["state"], strict=True)
     setup(model); discover(model)
     print("quantised tensors (conv inputs):", len(QSITES), flush=True)
     imgs, cal = load_cal()

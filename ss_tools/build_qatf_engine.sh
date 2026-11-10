@@ -14,6 +14,8 @@ cd $HOME/supership
 QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=${SS_NUM_QUERIES:-150} $PY $T/qat_export.py $CKPT $tmp/original.onnx ${BATCH:-8}
 $PY $T/rewrite_deform_onnx.py $tmp/original.onnx $tmp/fused.onnx
 $PY $T/rewrite_value_view.py $tmp/fused.onnx $tmp/view.onnx
+# WIDEN=1: encoder Split -> zero-padded convolution weights, Concat reads the block input directly (rewrite_widen.py)
+if [ "${WIDEN:-0}" = 1 ]; then $PY $T/rewrite_widen.py $tmp/view.onnx $tmp/view_w.onnx --widen && mv $tmp/view_w.onnx $tmp/view.onnx; fi
 [ -n "${KEEP_ONNX:-}" ] && cp $tmp/view.onnx $KEEP_ONNX
 run() { $PY -c "import ctypes,runpy,sys; ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); runpy.run_path(sys.argv.pop(1),run_name='__main__')" \
   $SITE/tensorrt_libs/libnvinfer.so.10 $CAND/runtime/lib/libss_deform.so $T/build_lean_engine.py --workspace-gb 4 "$@"; }
@@ -33,6 +35,8 @@ PYEOF
 if [ -n "${QLIST:-}" ]; then  # only the tensors the QAT simulated (make_qlist.py names) may be INT8
   $PY $T/filter_ranges.py $tmp/ranges.json $QLIST ${QLAYERS:-} ${QLAYERS:+$tmp/view.onnx}
 fi
+# TIE=Concat,Split,Resize,MaxPool: one INT8 range for the tensors joined by these ops (tie_ranges.py; QAT with QTIE)
+if [ -n "${TIE:-}" ]; then $PY $T/tie_ranges.py $tmp/view.onnx $tmp/ranges.json $tmp/ranges_tied.json $TIE | head -1; [ -n "${KEEP_GROUPS:-}" ] && cp $tmp/ranges_tied.json.groups $KEEP_GROUPS; mv $tmp/ranges_tied.json $tmp/ranges.json; fi
 [ -n "${KEEP_RANGES:-}" ] && cp $tmp/ranges.json $KEEP_RANGES
 run --model $tmp/view.onnx --output $OUT --optimization-level ${3:-5} --tensor-ranges $tmp/ranges.json
 echo "Built $OUT"

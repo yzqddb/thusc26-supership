@@ -21,7 +21,11 @@ torch.manual_seed(20261105)
 model, post, _ = qat.build()
 if os.environ.get("QFP"):  # qat_full checkpoint: plain floating-point graph (TensorRT calibrates it)
     import os as _os
-    model.load_state_dict(torch.load(ckpt, map_location="cuda")["state"], strict=True)
+    _st = torch.load(ckpt, map_location="cuda")["state"]; _own = model.state_dict()
+    # decoder.anchors / valid_mask depend on the input size (SS_N): keep the ones built for this size
+    _skip = [k for k in _st if k in _own and _st[k].shape != _own[k].shape]
+    assert set(_skip) <= {"decoder.anchors", "decoder.valid_mask"}, _skip
+    model.load_state_dict({k: v for k, v in _st.items() if k not in _skip}, strict=False)
     net = FusedU8(model.eval(), post).eval()
     images = torch.randint(0, 255, (batch, 3, qat.N, qat.N), dtype=torch.uint8, device="cuda")
     sizes = torch.full((batch, 2), qat.N, dtype=torch.int64, device="cuda")

@@ -83,6 +83,10 @@ def main():
     print("network outputs:", [(network.get_output(i).name, tuple(network.get_output(i).shape)) for i in range(network.num_outputs)], flush=True)
     config = builder.create_builder_config()
     config.set_flag(trt.BuilderFlag.FP16)
+    if os.environ.get("IO_HALF") == "1":  # split engines: feature tensors cross the engine boundary as FP16
+        for t in [network.get_input(i) for i in range(network.num_inputs)] + [network.get_output(i) for i in range(network.num_outputs)]:
+            if t.name.startswith("/model/") and t.dtype == trt.float32:
+                t.dtype = trt.float16
     if args.int8:
         config.set_flag(trt.BuilderFlag.INT8)
     if args.calibrate:
@@ -101,7 +105,7 @@ def main():
         plugin_in = set()
         for i in range(network.num_layers):
             layer = network.get_layer(i)
-            if layer.type == trt.LayerType.PLUGIN_V2:
+            if layer.type == trt.LayerType.PLUGIN_V2 and os.environ.get("INT8_PLUGIN") != "1":  # plugin version 3 reads INT8 maps
                 plugin_in.update(layer.get_input(j).name for j in range(layer.num_inputs) if layer.get_input(j) is not None)
         for i in range(network.num_inputs):
             t = network.get_input(i)
@@ -124,6 +128,32 @@ def main():
             if not inside and layer.type in heavy:
                 layer.precision = trt.float16
         print("int8 tensor ranges set:", set_n, "missing in scope:", miss, flush=True)
+        # FORCE_INT8=substr,substr: these layers must run in INT8 (the builder's own choice for the stem varies
+        # from build to build and its FP16 choice is much slower)
+        forced = 0
+        kinds = (trt.LayerType.CONVOLUTION, trt.LayerType.ACTIVATION, trt.LayerType.ELEMENTWISE, trt.LayerType.SCALE,
+                 trt.LayerType.CONCATENATION, trt.LayerType.POOLING, trt.LayerType.PADDING)
+        for sub_ in [x for x in os.environ.get("FORCE_INT8", "").split(",") if x]:
+            for i in range(network.num_layers):
+                layer = network.get_layer(i)
+                if sub_ in layer.name and layer.type in kinds:
+                    if all(layer.get_output(j).dynamic_range is not None for j in range(layer.num_outputs)):
+                        layer.precision = trt.int8
+                        for j in range(layer.num_outputs):
+                            layer.set_output_type(j, trt.int8)
+                        forced += 1
+        if os.environ.get("FORCE_INT8"):
+            print("forced int8 layers:", forced, flush=True)
+        # IO_INT8_MAPS=1 (split engines): the encoder maps cross the engine boundary as INT8 in the 32-channel
+        # block layout the INT8 convolutions produce and the sampling plugin (version 3) reads
+        if os.environ.get("IO_INT8_MAPS") == "1" and ranges is not None:
+            io = [network.get_input(i) for i in range(network.num_inputs)] + [network.get_output(i) for i in range(network.num_outputs)]
+            for t in io:
+                skip = [x for x in os.environ.get("IO_INT8_SKIP", "").split(",") if x]   # maps that stay FP16
+                if t.name.startswith("/model/encoder/") and t.name in ranges and not any(x in t.name for x in skip):
+                    amax = float(ranges[t.name]); t.dynamic_range = (-amax, amax)
+                    t.dtype = trt.int8; t.allowed_formats = 1 << int(trt.TensorFormat.CHW32)
+                    print("int8 CHW32 I/O:", t.name, flush=True)
     if args.ranges:
         import json
         ranges = json.load(open(args.ranges))
@@ -155,9 +185,20 @@ def main():
     config.builder_optimization_level = args.optimization_level
     if os.environ.get("DETAILED") == "1":  # keep per-layer information for the engine inspector
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
+    # The builder's measured layer timings decide which implementation each layer gets, and they vary from
+    # build to build (engines of the same graph differ by several percent). The timings of every build are
+    # saved next to the engine (OUT.tcache); TIMING_CACHE_IN=file rebuilds with the timings of an earlier build.
+    tc_in = os.environ.get("TIMING_CACHE_IN")
+    cache = config.create_timing_cache(open(tc_in, "rb").read() if tc_in else b"")
+    config.set_timing_cache(cache, ignore_mismatch=False)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("TensorRT did not build a compatible engine")
+    try:
+        with open(args.output + ".tcache", "wb") as handle:
+            handle.write(config.get_timing_cache().serialize())
+    except Exception as exc:  # the cache is a convenience only
+        print("timing cache not saved:", exc, flush=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     temporary = args.output + ".part"
     with open(temporary, "wb") as handle:

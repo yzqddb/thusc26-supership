@@ -290,6 +290,167 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
   k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
 }
 
+void ss_huff_launch_presync(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total, short* out,
+                            size_t ostride, SSHuffWork* w, const int* rec, const int* starts, cudaStream_t st) {
+  const int T = 128, G = (total + T - 1) / T;
+  cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
+  cudaMemsetAsync(w->flag, 0, sizeof(int), st);
+  cudaMemcpyAsync(w->flag_host, w->flag, sizeof(int), cudaMemcpyDeviceToHost, st);
+  if (total > 0) {
+    if (rec) {  // otherwise the caller has already queued the uploads into w->rec_a / w->starts on this stream
+      cudaMemcpyAsync(w->rec_a, rec, (size_t)total * sizeof(int4), cudaMemcpyHostToDevice, st);
+      cudaMemcpyAsync(w->starts, starts, (size_t)total * sizeof(int), cudaMemcpyHostToDevice, st);
+    }
+    k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, w->rec_a, w->starts, out, ostride);
+    k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
+  }
+  k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
+}
+
+// ---------------------------------------------------------------- CPU synchronisation
+// Fast CPU synchronisation: the AC symbols of up to four images are advanced in one interleaved loop;
+// block ends (DC symbol of the next block) and segment boundaries are handled per chain in a rare path.
+namespace syncfast {
+struct Tabs {             // combined lookups: 9 lookahead bits -> bits consumed | z advance << 8, 0 = long code
+  unsigned short ac[2][512], dc[2][512];   // [0] luma, [1] chroma
+  const SSHuffTable* fac[2]; const SSHuffTable* fdc[2];
+};
+inline void build(const SSHuffImage* im, Tabs* T) {
+  for (int c = 0; c < 2; ++c) {
+    const SSHuffTable& a = im->tab[im->ac[c]]; const SSHuffTable& d = im->tab[im->dc[c]];
+    T->fac[c] = &a; T->fdc[c] = &d;
+    for (int x = 0; x < 512; ++x) {
+      unsigned short e = a.lut[x]; int len = e >> 8, sym = e & 255, s = sym & 15, r = sym >> 4;
+      T->ac[c][x] = e ? (unsigned short)((len + s) | ((s ? r + 1 : (r == 15 ? 16 : 64)) << 8)) : 0;
+      e = d.lut[x]; len = e >> 8; sym = e & 255;
+      T->dc[c][x] = e ? (unsigned short)(len + (sym & 15)) : 0;
+    }
+  }
+}
+inline __attribute__((always_inline)) unsigned peek9(const unsigned char* d, long long p, unsigned* look32) {
+  unsigned long long v; std::memcpy(&v, d + (p >> 3), 8);
+  v = __builtin_bswap64(v) << (p & 7);
+  *look32 = (unsigned)(v >> 32);
+  return (unsigned)(v >> 55);
+}
+__attribute__((noinline, cold)) unsigned slow_ac(const SSHuffTable* t, unsigned look) {
+  int len = 16, sym = 0;
+  for (int l = 10; l <= 16; ++l) { int code = (int)(look >> (32 - l)); if (t->maxcode[l] >= 0 && code <= t->maxcode[l]) { len = l; sym = t->val[(code + t->valoff[l]) & 255]; break; } }
+  const int s = sym & 15, r = sym >> 4;
+  return (unsigned)((len + s) | ((s ? r + 1 : (r == 15 ? 16 : 64)) << 8));
+}
+__attribute__((noinline, cold)) unsigned slow_dc(const SSHuffTable* t, unsigned look) {
+  int len = 16, sym = 0;
+  for (int l = 10; l <= 16; ++l) { int code = (int)(look >> (32 - l)); if (t->maxcode[l] >= 0 && code <= t->maxcode[l]) { len = l; sym = t->val[(code + t->valoff[l]) & 255]; break; } }
+  return (unsigned)(len + (sym & 15));
+}
+struct Chain {
+  const unsigned char* d; const Tabs* T; int* rec; int* starts;
+  long long p, end, nbits; const unsigned short* tp; int zr, blk, run, j, nseg; bool live;
+};
+inline void record(Chain& c) {   // state at the start of segment c.j
+  int* r = c.rec + 4 * c.j;
+  r[0] = (int)(c.p & 0xffffffff); r[1] = (int)(c.p >> 32); r[2] = c.blk; r[3] = c.zr + 64 == 64 ? 0 : c.zr + 64;
+  c.starts[c.j] = c.run;
+  c.end = c.j == c.nseg - 1 ? c.nbits : (long long)(c.j + 1) * SS_HUFF_SEG_BITS;
+}
+// Rare path. Called when the block ended (zr >= 0) and / or the position reached the segment end.
+// Returns false when the image is finished. On return the chain is inside a block (zr < 0) and p < end.
+inline bool edge(Chain& c) {
+  for (;;) {
+    if (c.zr >= 0) {                       // block ended: the next symbol is the DC of the next block
+      c.blk = c.blk == 5 ? 0 : c.blk + 1; c.zr = 0;   // zr == 0 marks "z = 0" for record()
+      while (c.p >= c.end) { if (++c.j >= c.nseg) return false; c.zr = -64; record(c); c.zr = 0; }
+      const int cls = c.blk >= 4;
+      unsigned look; const unsigned i9 = peek9(c.d, c.p, &look);
+      unsigned e = c.T->dc[cls][i9];
+      if (__builtin_expect(e == 0, 0)) e = slow_dc(c.T->fdc[cls], look);
+      c.p += e; ++c.run; c.zr = -63; c.tp = c.T->ac[cls];
+    }
+    if (c.p < c.end) return true;
+    if (++c.j >= c.nseg) return false;
+    record(c);
+    if (c.zr < 0) return true;             // (cannot happen here; kept for symmetry)
+  }
+}
+inline void init(Chain& c, const SSHuffImage* im, const Tabs* T, const unsigned char* d, int* rec, int* starts) {
+  c.d = d; c.T = T; c.rec = rec; c.starts = starts; c.p = 0; c.nbits = im->nbits; c.blk = 5; c.run = 0; c.j = 0; c.nseg = im->nseg;
+  c.tp = T->ac[0]; c.live = false;
+  if (c.nseg <= 0) return;
+  // segment 0 starts at (0, block 0, z 0): written directly, then the first DC is taken by edge()
+  c.rec[0] = 0; c.rec[1] = 0; c.rec[2] = 0; c.rec[3] = 0; c.starts[0] = 0;
+  c.end = c.nseg == 1 ? c.nbits : (long long)SS_HUFF_SEG_BITS;
+  c.zr = 0;                                  // "block ended" with blk = 5 -> block 0
+  c.live = c.nbits > 0 && edge(c);
+}
+#define SS_SF_STEP(P, ZR, TP, C)                                        \
+  {                                                                      \
+    unsigned look_; const unsigned i_ = peek9((C).d, (P), &look_);       \
+    unsigned e_ = (TP)[i_];                                              \
+    if (__builtin_expect(e_ == 0, 0)) e_ = slow_ac((C).T->fac[(C).blk >= 4], look_); \
+    (P) += e_ & 255; (ZR) += (int)(e_ >> 8);                             \
+  }
+#define SS_SF_EDGE(K, P, ZR, TP, E)                                      \
+  if (__builtin_expect(((ZR) >= 0) | ((P) >= (E)), 0)) {                 \
+    c[K].p = (P); c[K].zr = (ZR);                                        \
+    if (!edge(c[K])) { c[K].live = false; goto finished; }               \
+    (P) = c[K].p; (ZR) = c[K].zr; (TP) = c[K].tp; (E) = c[K].end;        \
+  }
+inline void run_one(Chain& k) {
+  long long p = k.p, e = k.end; int zr = k.zr; const unsigned short* tp = k.tp;
+  for (;;) {
+    SS_SF_STEP(p, zr, tp, k)
+    if (__builtin_expect((zr >= 0) | (p >= e), 0)) {
+      k.p = p; k.zr = zr;
+      if (!edge(k)) { k.live = false; return; }
+      p = k.p; zr = k.zr; tp = k.tp; e = k.end;
+    }
+  }
+}
+inline void run(Chain* c, int n) {
+  while (n == 4) {
+    {
+      long long p0 = c[0].p, p1 = c[1].p, p2 = c[2].p, p3 = c[3].p, e0 = c[0].end, e1 = c[1].end, e2 = c[2].end, e3 = c[3].end;
+      int z0 = c[0].zr, z1 = c[1].zr, z2 = c[2].zr, z3 = c[3].zr;
+      const unsigned short *t0 = c[0].tp, *t1 = c[1].tp, *t2 = c[2].tp, *t3 = c[3].tp;
+      for (;;) {
+        SS_SF_STEP(p0, z0, t0, c[0]) SS_SF_STEP(p1, z1, t1, c[1]) SS_SF_STEP(p2, z2, t2, c[2]) SS_SF_STEP(p3, z3, t3, c[3])
+        SS_SF_EDGE(0, p0, z0, t0, e0) SS_SF_EDGE(1, p1, z1, t1, e1) SS_SF_EDGE(2, p2, z2, t2, e2) SS_SF_EDGE(3, p3, z3, t3, e3)
+        continue;
+      finished:
+        // one chain ended inside its edge handler; chains after it in this round have not been checked yet
+        c[0].p = p0; c[0].zr = z0; c[1].p = p1; c[1].zr = z1; c[2].p = p2; c[2].zr = z2; c[3].p = p3; c[3].zr = z3;
+        break;
+      }
+    }
+    // re-validate every live chain (a later chain of the round may be at a block end / segment end), drop finished ones
+    int m = 0;
+    for (int i = 0; i < 4; ++i) {
+      if (!c[i].live) continue;
+      if ((c[i].zr >= 0 || c[i].p >= c[i].end) && !edge(c[i])) { c[i].live = false; continue; }
+      c[m++] = c[i];
+    }
+    n = m;
+  }
+  for (int i = 0; i < n; ++i) if (c[i].live) run_one(c[i]);
+}
+}  // namespace syncfast
+
+void ss_huff_cpu_sync_multi(int count, const SSHuffImage* const* info, const unsigned char* const* ent, int* const* rec, int* const* starts) {
+  syncfast::Chain c[SS_HUFF_SYNC_WAYS]; syncfast::Tabs T[SS_HUFF_SYNC_WAYS];
+  int n = 0;
+  for (int i = 0; i < count && i < SS_HUFF_SYNC_WAYS; ++i) {
+    syncfast::build(info[i], &T[n]);
+    syncfast::init(c[n], info[i], &T[n], ent[i], rec[i], starts[i]);
+    if (c[n].live) ++n;
+  }
+  syncfast::run(c, n);
+}
+void ss_huff_cpu_sync(const SSHuffImage* im, const unsigned char* d, int* rec, int* starts) {
+  const SSHuffImage* ii[1] = {im}; const unsigned char* ee[1] = {d}; int* rr[1] = {rec}; int* ss[1] = {starts};
+  ss_huff_cpu_sync_multi(1, ii, ee, rr, ss);
+}
+
 // ---------------------------------------------------------------- CPU marker parsing
 static void build_table(const unsigned char* bits, const unsigned char* vals, int nvals, SSHuffTable* t) {
   int code = 0, k = 0;

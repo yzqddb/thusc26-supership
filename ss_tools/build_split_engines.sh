@@ -1,0 +1,44 @@
+#!/bin/bash
+# Split engines from a QAT checkpoint: build_split_engines.sh CKPT OUTDIR [G]
+#   OUTDIR/model_lean.engine  A: images -> encoder maps + selected queries / anchors (batch 8, INT8 backbone + encoder)
+#   OUTDIR/model_b.engine     B: decoder layers, heads, postprocessing at batch 8*G (FP16)
+#   OUTDIR/model_b8.engine    B at batch 8 (a last group of one batch)
+# The two larger encoder maps cross the engine boundary as INT8 in TensorRT's 32-channel block layout (read
+# directly by sampling plugin version 3); the smallest map stays FP16, as in the QAT placement.
+# Calibration: TensorRT min/max on training images (same as build_qatf_engine.sh). Every build also writes
+# ENGINE.tcache; TIMING_CACHE_A=file rebuilds A with the layer timings of an earlier build (the builder's
+# choices vary by several percent from build to build).
+set -euo pipefail
+CKPT=$(readlink -f "$1"); OUT=$(readlink -f "$2"); G=${3:-4}
+PY=${PYTHON_BIN:-$HOME/venv/bin/python}; T=$HOME/supership/ss_tools; CAND=${CAND:-$HOME/cands/fp16_576}
+PL=${PLUGIN:-$CAND/runtime/lib/libss_deform.so}
+SITE=$($PY -c "import sysconfig;print(sysconfig.get_paths()['purelib'])"); libs=$SITE/tensorrt_libs
+for p in cudnn cublas cuda_runtime cuda_nvrtc nvjitlink cufft curand cusparse cusolver; do [ -d $SITE/nvidia/$p/lib ] && libs=$libs:$SITE/nvidia/$p/lib; done
+export LD_LIBRARY_PATH=$libs OMP_NUM_THREADS=1
+tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT
+mkdir -p $OUT; cd $HOME/supership
+run() { $PY -c "import ctypes,runpy,sys; ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); runpy.run_path(sys.argv.pop(1),run_name='__main__')" \
+  $SITE/tensorrt_libs/libnvinfer.so.10 $PL $T/build_lean_engine.py --workspace-gb 4 "$@"; }
+for N in 8 $((8 * G)); do
+  QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=${SS_NUM_QUERIES:-150} $PY $T/qat_export.py $CKPT $tmp/orig$N.onnx $N
+  $PY $T/rewrite_deform_onnx.py $tmp/orig$N.onnx $tmp/fused$N.onnx
+  SS_PLUGIN_VERSION=3 $PY $T/rewrite_value_view.py $tmp/fused$N.onnx $tmp/native$N.onnx --native
+  $PY $T/split_ab.py $tmp/native$N.onnx $tmp/A$N.onnx $tmp/B$N.onnx
+done
+if [ -n "${RANGES:-}" ]; then cp $RANGES $tmp/ranges.json; else
+  NO_VC=1 CALIB_CACHE_OUT=$tmp/calib.cache run --model $tmp/orig8.onnx --output $tmp/calib.engine --optimization-level ${CAL_LEVEL:-1} --calibrate || true
+  [ -s $tmp/calib.cache ] || { echo "no calibration cache"; exit 1; }
+  $PY - $tmp/calib.cache $tmp/ranges.json <<'PYEOF'
+import json, struct, sys
+ranges = {}
+for line in open(sys.argv[1], "rb").read().decode().splitlines()[1:]:
+    name, h = line.rsplit(": ", 1)
+    ranges[name] = struct.unpack("!f", bytes.fromhex(h.strip()))[0] * 127.0
+json.dump(ranges, open(sys.argv[2], "w"))
+PYEOF
+fi
+export IO_HALF=1 IO_INT8_MAPS=1 IO_INT8_SKIP=pan_blocks.1 DETAILED=1
+INT8_PLUGIN=1 run --model $tmp/B8.onnx --output $OUT/model_b8.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
+INT8_PLUGIN=1 run --model $tmp/B$((8 * G)).onnx --output $OUT/model_b.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
+TIMING_CACHE_IN=${TIMING_CACHE_A:-} INT8_AIFI=1 run --model $tmp/A8.onnx --output $OUT/model_lean.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
+echo "Built $OUT (group of $G batches)"

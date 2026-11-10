@@ -14,7 +14,7 @@ from multiprocessing import Pool
 from PIL import Image
 sys.path.insert(0, ".")
 os.environ.setdefault("SS_EVAL_IDX", "1"); os.environ.setdefault("SS_NUM_QUERIES", "150")
-N = 576
+N = int(os.environ.get("SS_N", "576"))
 
 
 def load(path):

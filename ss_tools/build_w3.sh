@@ -25,16 +25,19 @@ python3 $T/patch_first.py
 python3 $T/patch_second.py
 python3 $T/patch_tail.py
 python3 $T/patch_fastio.py
+python3 $T/patch_presync.py
 [ "${SPINPOOL:-0}" = 1 ] && python3 $T/patch_spinpool.py
 [ "${TRACE:-0}" = 1 ] && python3 $T/patch_trace.py
 [ "${MARKS2:-0}" = 1 ] && python3 $T/patch_marks2.py
 [ "${PREPTIME:-0}" = 1 ] && python3 $T/patch_preptime.py
 [ "${MARKS3:-0}" = 1 ] && python3 $T/patch_marks3.py
+[ -n "${SPLIT_G:-}" ] && python3 $T/patch_split.py
 sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
 cd ..
 cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12
 cp $HOME/supership/runtime/lib/libjpeg.so.8.3.2 runtime/lib/libjpeg.so.8
 rm -f runtime/lib/libstdc++.so.6
+[ -n "${SPLIT_G:-}" ] && EXTRA_DEF="${EXTRA_DEF:-} -DSS_SPLIT_G=$SPLIT_G"
 DEF="-DSS_MODEL_SIZE=${MODEL_SIZE:-640} -DSS_MODEL_BATCH=${MODEL_BATCH:-8} -DSS_HUFF_CHUNK=${HUFF_CHUNK:-40} ${EXTRA_DEF:-}"
 B=/tmp/w3_build; mkdir -p $B
 $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_resize_variable.cu -o $B/resize.o

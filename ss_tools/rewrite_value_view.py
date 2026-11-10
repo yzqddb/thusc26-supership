@@ -12,6 +12,7 @@ plugin version 2, which reads [B, 256, h, w] (or its channel-last form) directly
 Usage: rewrite_value_view.py in.onnx out.onnx [--native]
 """
 import collections
+import os
 import sys
 
 import numpy as np
@@ -68,7 +69,7 @@ for n in samplers:
             n.input[i] = maps[k]
             for a in n.attribute:
                 if a.name == "plugin_version":
-                    a.s = b"2"
+                    a.s = os.environ.get("SS_PLUGIN_VERSION", "2").encode()
         else:
             n.input[i] = views[k]
         replaced += 1

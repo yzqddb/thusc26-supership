@@ -41,6 +41,19 @@ struct SSHuffWork {
   int* flag; int* flag_host;
 };
 void ss_huff_alloc(SSHuffWork* w, int max_segments);
+// CPU: decode the symbols of one prepared image sequentially (no coefficients are stored) and record the
+// state at the start of every segment (rec: 4 ints per segment, as the device int4 records) and the number
+// of blocks started before it (starts). This is the fixed point the GPU synchronisation passes converge to.
+void ss_huff_cpu_sync(const SSHuffImage* info, const unsigned char* entropy, int* rec, int* starts);
+// The same for up to SS_HUFF_SYNC_WAYS images at once: the symbol chains of different images are independent,
+// so one core advances them in an interleaved loop (the per-symbol work is a chain of dependent loads).
+#define SS_HUFF_SYNC_WAYS 4
+void ss_huff_cpu_sync_multi(int count, const SSHuffImage* const* info, const unsigned char* const* entropy, int* const* rec, int* const* starts);
+// Like ss_huff_launch, but the segment states come from ss_huff_cpu_sync: rec / starts hold the records of
+// all images of the group consecutively (image i at segment seg0), in pinned host memory that stays
+// valid until the stream reaches this point. No synchronisation passes run; *w->flag_host becomes 0.
+void ss_huff_launch_presync(const SSHuffImage* imgs, const unsigned char* raw, size_t raw_stride, int n, int total_segments,
+                            short* out, size_t out_stride, SSHuffWork* w, const int* rec, const int* starts, cudaStream_t stream);
 // Asynchronously decode n prepared images (descriptors imgs[i] on the device, entropy data at
 // raw + i * raw_stride) into coefficient payloads at out + i * out_stride (int16 elements).
 // Descriptors must have seg0 set (cumulative nseg); nseg = width = height = 0 skips an image.

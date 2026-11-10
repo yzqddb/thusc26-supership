@@ -1,9 +1,19 @@
 #!/bin/bash
-# Build the final C++/CUDA worker into ~/supership/cpp (576 input, 150 queries, FP16 lean engine).
+# Build the final C++/CUDA worker into ~/supership/cpp: 576 input, 150 queries, split inference
+# (encoder part at batch 8, decoder once per SPLIT_G batches). Engines and the sampling plugin library come from
+# ENGINE_DIR (built by ss_tools/build_split_engines.sh and ss_tools/build_deform_plugin.sh).
+# SPLIT_G= (empty) builds the single-engine worker with ENGINE as model_lean.engine instead.
 set -e
-MODEL_SIZE=576 HUFF_CHUNK=${HUFF_CHUNK:-16} OUTDIR=$HOME/cands/w_final bash $HOME/supership/ss_tools/build_w3.sh
+SPLIT_G=${SPLIT_G-4}
+ENGINE_DIR=${ENGINE_DIR:-$HOME/cands/fp16_576/split}
+SPLIT_G=$SPLIT_G MODEL_SIZE=576 HUFF_CHUNK=${HUFF_CHUNK:-16} OUTDIR=$HOME/cands/w_final bash $HOME/supership/ss_tools/build_w3.sh
 rm -rf $HOME/supership/cpp && mkdir -p $HOME/supership/cpp
 cp -a $HOME/cands/w_final/runtime $HOME/supership/cpp/
 cd $HOME/supership/cpp/runtime && rm -f *.cu *.cpp *.c *.hpp *.h
-cp ${ENGINE:-$HOME/cands/fp16_576/model576q150_int8_qat.engine} $HOME/supership/cpp/runtime/model_lean.engine
+if [ -n "$SPLIT_G" ]; then
+  cp $ENGINE_DIR/model_lean.engine $ENGINE_DIR/model_b.engine $ENGINE_DIR/model_b8.engine $HOME/supership/cpp/runtime/
+  cp $ENGINE_DIR/libss_deform.so $HOME/supership/cpp/runtime/lib/libss_deform.so
+else
+  cp ${ENGINE:-$HOME/cands/fp16_576/model576q150_int8_qat.engine} $HOME/supership/cpp/runtime/model_lean.engine
+fi
 echo "final worker in $HOME/supership/cpp"
