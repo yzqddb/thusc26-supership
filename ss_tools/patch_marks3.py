@@ -9,7 +9,14 @@ s = sub(s, """    cuda_check(cudaEventSynchronize(decoded[b]), "huff decode");
     cuda_check(cudaEventSynchronize(decoded[b]), "huff decode");
     if (c < 2) ss_mark(c == 0 ? "c0_decoded" : "c1_decoded");
 """)
-s = sub(s, """        if (split) engine.launch_split(slot); else engine.launch(slot);
+if "engine.launch_split(slot, processed + size_t(count) >= n);" in s:  # split build (patch_split.py)
+    s = sub(s, """        engine.launch_split(slot, processed + size_t(count) >= n);
+""", """        if (batch_index < 3) ss_mark("before_launch");
+        engine.launch_split(slot, processed + size_t(count) >= n);
+        if (batch_index < 3) ss_mark("launched");
+""")
+else:
+    s = sub(s, """        if (split) engine.launch_split(slot); else engine.launch(slot);
 """, """        if (batch_index < 3) ss_mark("before_launch");
         if (split) engine.launch_split(slot); else engine.launch(slot);
         if (batch_index < 3) ss_mark("launched");

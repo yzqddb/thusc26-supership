@@ -157,6 +157,74 @@ __global__ void __launch_bounds__(SS_PREP_BLOCK) ss_coef_hpass(const SSResizeInf
   inter[o + 2 * plane] = (uint8_t)min(max(ab >> 22, 0), 255);
 }
 
+#ifndef SS_HPASS2
+#define SS_HPASS2 1
+#endif
+#define SS_HP2_SPAN 512   // source columns of one column tile (192 outputs need about 350)
+#ifndef SS_HP2_ROWS
+#define SS_HP2_ROWS 4
+#endif
+__global__ void __launch_bounds__(SS_PREP_BLOCK) ss_coef_hpass2(const SSResizeInfo* info, const uint8_t* yuv, const int* hidx, const int* hk,
+                                                                uint8_t* inter) {
+  constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS, hw = S / 2, R = SS_HP2_ROWS;
+  const int b = blockIdx.z;
+  if (info[b].already_chw != 2) return;  // uniform per block
+  const int x0 = blockIdx.x * blockDim.x, x = x0 + threadIdx.x, xl = min(OUT, x0 + (int)blockDim.x) - 1;
+  const int y0 = R * blockIdx.y;
+  const uint8_t* Yp = yuv + size_t(b) * SS_COEF_YUV;
+  const uint8_t* Up = Yp + S * S;
+  const uint8_t* Vp = Up + hw * hw;
+  // source columns of this tile (taps are sorted; padded taps repeat the first index with weight 0)
+  int lo = S, hi = -1;
+  for (int t = 0; t < taps; t++) { lo = min(lo, hidx[x0 * taps + t]); hi = max(hi, hidx[xl * taps + t]); }
+  const int n = hi - lo + 1;
+  const int jlo = max(0, (lo >> 1) - 1), jhi = min(hw - 1, (hi >> 1) + 1), nc = jhi - jlo + 1;
+  __shared__ short cs[R][2][SS_HP2_SPAN / 2 + 4];      // [row][Cb, Cr][column]: 3 * nearer chroma row + farther row
+  __shared__ uint8_t sr[R][SS_HP2_SPAN], sg[R][SS_HP2_SPAN], sb[R][SS_HP2_SPAN];
+  for (int k = threadIdx.x; k < R * nc; k += blockDim.x) {
+    const int r = k / nc, kk = k - r * nc, j = jlo + kk, Y = y0 + r, ci = Y >> 1;
+    const int far = (Y & 1) ? min(ci + 1, hw - 1) : max(ci - 1, 0);
+    cs[r][0][kk] = (short)(3 * Up[ci * hw + j] + Up[far * hw + j]);
+    cs[r][1][kk] = (short)(3 * Vp[ci * hw + j] + Vp[far * hw + j]);
+  }
+  __syncthreads();
+  for (int k = threadIdx.x; k < R * n; k += blockDim.x) {
+    const int r = k / n, i = k - r * n, sx = lo + i, j = sx >> 1;
+    const int yy = Yp[(y0 + r) * S + sx];
+    int cb, cr;
+    const short* cu = cs[r][0]; const short* cv = cs[r][1];
+    if ((sx & 1) == 0) {
+      const int jm = max(j - 1, 0) - jlo;
+      cb = (3 * cu[j - jlo] + cu[jm] + 8) >> 4; cr = (3 * cv[j - jlo] + cv[jm] + 8) >> 4;
+    } else {
+      const int jp = min(j + 1, hw - 1) - jlo;
+      cb = (3 * cu[j - jlo] + cu[jp] + 7) >> 4; cr = (3 * cv[j - jlo] + cv[jp] + 7) >> 4;
+    }
+    const int xcr = cr - 128, xcb = cb - 128;
+    sr[r][i] = (uint8_t)min(max(yy + ((91881 * xcr + 32768) >> 16), 0), 255);
+    sg[r][i] = (uint8_t)min(max(yy + (((-22554 * xcb + 32768) + (-46802 * xcr)) >> 16), 0), 255);
+    sb[r][i] = (uint8_t)min(max(yy + ((116130 * xcb + 32768) >> 16), 0), 255);
+  }
+  __syncthreads();
+  if (x >= OUT) return;
+  int a[R][3];
+#pragma unroll
+  for (int r = 0; r < R; ++r) a[r][0] = a[r][1] = a[r][2] = 1 << 21;
+  for (int t = 0; t < taps; t++) {
+    const int i = hidx[x * taps + t] - lo, k = hk[x * taps + t];
+#pragma unroll
+    for (int r = 0; r < R; ++r) { a[r][0] += sr[r][i] * k; a[r][1] += sg[r][i] * k; a[r][2] += sb[r][i] * k; }
+  }
+  const size_t plane = size_t(S) * OUT;
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const size_t o = (size_t(b) * 3 * S + y0 + r) * OUT + x;
+    inter[o] = (uint8_t)min(max(a[r][0] >> 22, 0), 255);
+    inter[o + plane] = (uint8_t)min(max(a[r][1] >> 22, 0), 255);
+    inter[o + 2 * plane] = (uint8_t)min(max(a[r][2] >> 22, 0), 255);
+  }
+}
+
 __global__ void ss_coef_vpass(const SSResizeInfo* info, const uint8_t* inter, const int* vidx, const int* vk,
                               uint8_t* out) {
   constexpr int S = SS_COEF_EDGE, OUT = SS_SIZE, taps = SS_COEF_TAPS;
@@ -184,7 +252,11 @@ extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* out
   ss_coef_idct<<<(unsigned)((total + 127) / 128), 128, 0, stream>>>(inputs, info, t->yuv);
   dim3 block(SS_PREP_BLOCK), gh((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, S, SS_BATCH),
       gv((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, SS_SIZE, SS_BATCH);
+#if SS_HPASS2
+  ss_coef_hpass2<<<dim3((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, S / SS_HP2_ROWS, SS_BATCH), block, 0, stream>>>(info, t->yuv, t->idx, t->kk, t->inter);
+#else
   ss_coef_hpass<<<gh, block, 0, stream>>>(info, t->yuv, t->idx, t->kk, t->tab, t->inter);
+#endif
   ss_coef_vpass<<<gv, block, 0, stream>>>(info, t->inter, t->idx, t->kk, output);
   return cudaGetLastError();
 }

@@ -25,13 +25,18 @@ python3 $T/patch_first.py
 python3 $T/patch_second.py
 python3 $T/patch_tail.py
 python3 $T/patch_fastio.py
+python3 $T/patch_hsinit.py
+python3 $T/patch_preplow.py
 python3 $T/patch_presync.py
 [ "${SPINPOOL:-0}" = 1 ] && python3 $T/patch_spinpool.py && python3 $T/patch_spin_block.py
 [ "${TRACE:-0}" = 1 ] && python3 $T/patch_trace.py
 [ "${MARKS2:-0}" = 1 ] && python3 $T/patch_marks2.py
 [ "${PREPTIME:-0}" = 1 ] && python3 $T/patch_preptime.py
-[ "${MARKS3:-0}" = 1 ] && python3 $T/patch_marks3.py
 [ -n "${SPLIT_G:-}" ] && python3 $T/patch_split.py
+[ "${MARKS3:-0}" = 1 ] && python3 $T/patch_marks3.py
+[ "${TRACE2:-0}" = 1 ] && python3 $T/patch_trace_split.py
+python3 $T/patch_firstsmall.py
+python3 $T/patch_prepnice.py
 sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
 cd ..
 cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12
