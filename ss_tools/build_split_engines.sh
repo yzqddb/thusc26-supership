@@ -23,6 +23,8 @@ for N in 8 $((8 * G)); do
   QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=${SS_NUM_QUERIES:-150} $PY $T/qat_export.py $CKPT $tmp/orig$N.onnx $N
   $PY $T/rewrite_deform_onnx.py $tmp/orig$N.onnx $tmp/fused$N.onnx
   SS_PLUGIN_VERSION=3 $PY $T/rewrite_value_view.py $tmp/fused$N.onnx $tmp/native$N.onnx --native
+  # query projection as a 1x1 convolution on the maps (no token-layout transposes of the maps)
+  $PY $T/rewrite_qsel4.py $tmp/native$N.onnx $tmp/native${N}q.onnx && mv $tmp/native${N}q.onnx $tmp/native$N.onnx
   $PY $T/split_ab.py $tmp/native$N.onnx $tmp/A$N.onnx $tmp/B$N.onnx
 done
 if [ -n "${RANGES:-}" ]; then cp $RANGES $tmp/ranges.json; else

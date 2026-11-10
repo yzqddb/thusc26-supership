@@ -1,6 +1,6 @@
-run 1/5: 0.054011 s, 51593 detections, output/reference_submission.run1.json
-run 2/5: 0.055608 s, 51593 detections, output/reference_submission.run2.json
-run 3/5: 0.055444 s, 51593 detections, output/reference_submission.run3.json
-run 4/5: 0.054378 s, 51593 detections, output/reference_submission.run4.json
-run 5/5: 0.054914 s, 51593 detections, output/reference_submission.run5.json
-{"runs_seconds":[0.054011055,0.055607626,0.055444477,0.054378141,0.054913963],"median_seconds":0.054913963}
+run 1/5: 0.055053 s, 51840 detections, output/reference_submission.run1.json
+run 2/5: 0.054021 s, 51840 detections, output/reference_submission.run2.json
+run 3/5: 0.053973 s, 51840 detections, output/reference_submission.run3.json
+run 4/5: 0.055303 s, 51840 detections, output/reference_submission.run4.json
+run 5/5: 0.053922 s, 51840 detections, output/reference_submission.run5.json
+{"runs_seconds":[0.055053087,0.054021391,0.053972781,0.055303118,0.053922496],"median_seconds":0.054021391}
