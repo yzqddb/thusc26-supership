@@ -95,6 +95,34 @@ __device__ __forceinline__ void step(const SSHuffImage& im, const unsigned char*
   }
 }
 
+#ifndef SS_HUFF_LEAN
+#define SS_HUFF_LEAN 1
+#endif
+// Combined-table entry of the next symbol (bits | advance << 5 | value bits << 12) and the lookahead it was read from.
+__device__ __forceinline__ unsigned lean_entry(const SSHuffImage& im, const unsigned char* d, const St& st, unsigned& look) {
+  look = peek32(d, 0, st.p);
+  const int c = comp_of(st.blk), isdc = st.z == 0;
+  unsigned e = im.comb[c * 2 + isdc][look >> 23];
+  if (e == 0) {  // code longer than 9 bits
+    const SSHuffTable& t = im.tab[isdc ? im.dc[c] : im.ac[c]];
+    int len = 16, sym = 0;
+    for (int l = 10; l <= 16; ++l) {
+      int code = (int)(look >> (32 - l));
+      if (t.maxcode[l] >= 0 && code <= t.maxcode[l]) { len = l; sym = t.val[(code + t.valoff[l]) & 255]; break; }
+    }
+    const int s = sym & 15, r = sym >> 4;
+    const int adv = isdc ? 1 : (s ? r + 1 : (r == 15 ? 16 : 64));
+    e = (unsigned)(len + s) | ((unsigned)adv << 5) | ((unsigned)s << 12);
+  }
+  return e;
+}
+// State update of one symbol (same result as step()).
+__device__ __forceinline__ void lean_advance(St& st, unsigned e) {
+  st.p += e & 31;
+  st.z += (int)((e >> 5) & 127);
+  if (st.z >= 64) { st.z = 0; st.blk = st.blk == 5 ? 0 : st.blk + 1; }
+}
+
 __device__ __forceinline__ int extend(unsigned v, int s) {
   int x = (int)v;
   return s == 0 ? 0 : (x < (1 << (s - 1)) ? x - (1 << s) + 1 : x);
@@ -135,8 +163,13 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
   for (int hop = 0;; ++hop) {
     bool last = j == im.nseg - 1;
     long long end = last ? im.nbits : (long long)(j + 1) * SS_HUFF_SEG_BITS;
-    int zz, s; unsigned v; bool started; int nb = 0;
+    int nb = 0;
+#if SS_HUFF_LEAN
+    while (st.p < end) { unsigned look; const unsigned e = lean_entry(im, d, st, look); nb += st.z == 0; lean_advance(st, e); }
+#else
+    int zz, s; unsigned v; bool started;
     while (st.p < end) { step(im, d, nbytes, st, zz, s, v, started); nb += started; }
+#endif
     counts[g] = nb;
     if (last) return;
     int4 r = pack(st);
@@ -209,12 +242,30 @@ __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_
   short* base = out + (size_t)i * stride;
   int cur = starts[g] - 1;  // most recently started block
   short* blk = (st.z > 0 && cur >= 0 && cur < total_blocks) ? block_ptr(base, im, cur) : nullptr;
+#if SS_HUFF_LEAN
+  while (st.p < end) {
+    unsigned look; const unsigned e = lean_entry(im, d, st, look);
+    const int tot = (int)(e & 31), adv = (int)((e >> 5) & 127), s = (int)(e >> 12);
+    const bool isdc = st.z == 0;
+    if (isdc) { ++cur; blk = cur < total_blocks ? block_ptr(base, im, cur) : nullptr; }
+    const int zz = st.z + adv - 1;                 // DC: 0; AC value: position after the zero run
+    if (s && zz < 64 && blk) {
+      const int len = tot - s;
+      // code and value bits fit in the 32 lookahead bits except for 16-bit codes with long values
+      const unsigned v = (len + s <= 32) ? ((look << len) >> (32 - s)) : (peek32(d, 0, st.p + len) >> (32 - s));
+      blk[zzs[zz]] = (short)extend(v, s);
+    }
+    lean_advance(st, e);
+  }
+  (void)nbytes;
+#else
   int zz, s; unsigned v; bool started;
   while (st.p < end) {
     step(im, d, nbytes, st, zz, s, v, started);
     if (started) { ++cur; blk = cur < total_blocks ? block_ptr(base, im, cur) : nullptr; }
     if (zz >= 0 && blk) blk[zzs[zz]] = (short)extend(v, s);
   }
+#endif
 }
 
 // DC prediction: cumulative sum of DC differences per component in decode order.
@@ -554,6 +605,17 @@ int ss_huff_prepare(const unsigned char* b, size_t n, SSHuffImage* im, unsigned 
       }
       size_t padded = ((o + 3) & ~size_t(3)) + 8;
       std::memset(ent + o, 0, padded - o);
+      for (int cc = 0; cc < 3; ++cc)
+        for (int kind = 0; kind < 2; ++kind) {   // 0 AC, 1 DC
+          const SSHuffTable& t = im->tab[kind ? im->dc[cc] : im->ac[cc]];
+          unsigned short* out = im->comb[cc * 2 + kind];
+          for (int x = 0; x < 512; ++x) {
+            const unsigned short e = t.lut[x];
+            const int len = e >> 8, sym = e & 255, s = sym & 15, r = sym >> 4;
+            const int adv = kind ? 1 : (s ? r + 1 : (r == 15 ? 16 : 64));
+            out[x] = e ? (unsigned short)((len + s) | (adv << 5) | (s << 12)) : 0;
+          }
+        }
       im->width = w; im->height = h; im->nbits = (long long)o * 8; im->byte_off = 0;
       im->nseg = int((im->nbits + SS_HUFF_SEG_BITS - 1) / SS_HUFF_SEG_BITS); im->seg0 = 0;
       return 0;

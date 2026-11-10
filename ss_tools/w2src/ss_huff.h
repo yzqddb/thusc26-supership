@@ -25,6 +25,10 @@ struct SSHuffImage {
   int dc[3], ac[3];    // table slot (0..3) of each component
   SSHuffTable tab[4];
   short quant[192];    // natural order, Y/Cb/Cr
+  // Combined lookup per component (Y, Cb, Cr) and symbol kind (AC, DC): 9 lookahead bits ->
+  // code + value bits | z advance << 5 | value bit count << 12 (DC: advance 1; AC value: run + 1; ZRL: 16;
+  // EOB: 64). 0 = code longer than 9 bits (resolved through tab[]).
+  unsigned short comb[6][512];
 };
 
 
