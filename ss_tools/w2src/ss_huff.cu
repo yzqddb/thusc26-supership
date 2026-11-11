@@ -604,6 +604,9 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments) {
 #endif
 }
 
+#ifndef SS_WRITE_T
+#define SS_WRITE_T 256   // k_write block size (128: 0.24 ms slower end to end, 22 alternating rounds)
+#endif
 #ifndef SS_HUFF_SYNC_T
 #define SS_HUFF_SYNC_T 128
 #endif
@@ -642,7 +645,7 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
     k_dcfix<<<G, T, 0, st>>>(imgs, n, total, w->starts, w->counts, w->dcstart, out, ostride);
 #else
     k_scan<<<n, SS_SCAN_T, 0, st>>>(imgs, w->counts, w->starts);
-    if (!(diag & 2)) k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride, (diag & 32) ? 1 : 0);
+    if (!(diag & 2)) k_write<<<(total + SS_WRITE_T - 1) / SS_WRITE_T, SS_WRITE_T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride, (diag & 32) ? 1 : 0);
     if (!(diag & 16)) k_dc<<<dim3(n, 3), SS_SCAN_T, 0, st>>>(imgs, out, ostride);
 #endif
   }
