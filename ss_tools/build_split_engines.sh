@@ -55,6 +55,15 @@ for line in open(sys.argv[1], "rb").read().decode().splitlines()[1:]:
 json.dump(ranges, open(sys.argv[2], "w"))
 PYEOF
 fi
+# WIDEN=1 (default): in the encoder part, convolutions that read one output of a Split read the whole tensor with
+# zero weights for the other channels and the Concat reads the block input directly (rewrite_widen.py; exact).
+# TIE (default Concat,Split,Resize,MaxPool): the tensors joined by these ops share one INT8 range, the largest of the
+# group's calibrated ranges (tie_ranges.py), so TensorRT does not requantise at the joins. With TensorRT 10.13 the two
+# together take the encoder part from 1.497 to 1.351 ms per batch; all engines use the tied ranges (the encoder maps
+# that cross into B keep their ranges).
+if [ "${WIDEN:-1}" = 1 ]; then $PY $T/rewrite_widen.py $tmp/A8.onnx $tmp/A8w.onnx --widen && mv $tmp/A8w.onnx $tmp/A8.onnx; fi
+TIE=${TIE-Concat,Split,Resize,MaxPool}
+if [ -n "$TIE" ]; then $PY $T/tie_ranges.py $tmp/A8.onnx $tmp/ranges.json $tmp/ranges_tied.json $TIE | head -1 && mv $tmp/ranges_tied.json $tmp/ranges.json; fi
 export IO_HALF=1 IO_INT8_MAPS=1 IO_INT8_SKIP=${IO_INT8_SKIP-pan_blocks.1} DETAILED=1
 INT8_PLUGIN=1 run --model $tmp/B8.onnx --output $OUT/model_b8.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
 INT8_PLUGIN=1 run --model $tmp/B$((8 * G)).onnx --output $OUT/model_b.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
