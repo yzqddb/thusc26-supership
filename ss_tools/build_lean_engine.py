@@ -97,7 +97,7 @@ def main():
         ranges = json.load(open(args.tensor_ranges)) if args.tensor_ranges else None
         config.set_flag(trt.BuilderFlag.INT8)
         config.set_flag(trt.BuilderFlag.PREFER_PRECISION_CONSTRAINTS)
-        scope = ("/model/backbone/", "/model/encoder/")
+        scope = ("/model/backbone/", "/model/encoder/") + (("/model/decoder/",) if os.environ.get("INT8_DECODER") == "1" else ())  # INT8_DECODER=1: decoder too (PTQ ranges)
         heavy = (trt.LayerType.CONVOLUTION, trt.LayerType.MATRIX_MULTIPLY, trt.LayerType.POOLING, trt.LayerType.RESIZE)
         floats = (trt.float32, trt.float16)
         set_n = miss = 0
