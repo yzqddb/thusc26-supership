@@ -183,6 +183,16 @@ def main():
         config.set_flag(trt.BuilderFlag.EXCLUDE_LEAN_RUNTIME)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, args.workspace_gb << 30)
     config.builder_optimization_level = args.optimization_level
+    # AUX_STREAMS=n: auxiliary streams the engine may use for parallel branches (TensorRT default: its own choice)
+    if os.environ.get("AUX_STREAMS") is not None:
+        config.max_aux_streams = int(os.environ["AUX_STREAMS"])
+    # TACTIC_SOURCES=comma list of trt.TacticSource names to allow (e.g. CUBLAS,CUBLAS_LT,EDGE_MASK_CONVOLUTIONS)
+    if os.environ.get("TACTIC_SOURCES") is not None:
+        mask = 0
+        for name in [x for x in os.environ["TACTIC_SOURCES"].split(",") if x]:
+            mask |= 1 << int(getattr(trt.TacticSource, name))
+        config.set_tactic_sources(mask)
+    print("aux streams:", config.max_aux_streams, "tactic sources:", config.get_tactic_sources(), flush=True)
     if os.environ.get("DETAILED") == "1":  # keep per-layer information for the engine inspector
         config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     # The builder's measured layer timings decide which implementation each layer gets, and they vary from
