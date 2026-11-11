@@ -188,12 +188,51 @@ def main():
     # The builder's measured layer timings decide which implementation each layer gets, and they vary from
     # build to build (engines of the same graph differ by several percent). The timings of every build are
     # saved next to the engine (OUT.tcache); TIMING_CACHE_IN=file rebuilds with the timings of an earlier build.
+    # ALGO_LOG=file records, per layer, the candidate implementations and the builder's choice;
+    # ALGO_FORCE=file ({layer: [implementation, tactic]}) pins those layers to one candidate (layers not listed,
+    # or whose pinned candidate is not offered, keep the builder's own choice). Used for per-layer search.
+    selector = None
+    if os.environ.get("ALGO_LOG") or os.environ.get("ALGO_FORCE"):
+        import json
+
+        class Selector(trt.IAlgorithmSelector):
+            def __init__(self):
+                trt.IAlgorithmSelector.__init__(self)
+                self.force = json.load(open(os.environ["ALGO_FORCE"])) if os.environ.get("ALGO_FORCE") else {}
+                self.log = {"choices": {}, "chosen": {}, "forced": 0, "missed": []}
+
+            def select_algorithms(self, context, choices):
+                ids = [[int(c.algorithm_variant.implementation), int(c.algorithm_variant.tactic)] for c in choices]
+                seen = self.log["choices"].setdefault(context.name, [])
+                for i in ids:
+                    if i not in seen:
+                        seen.append(i)
+                want = self.force.get(context.name)
+                if want is not None:
+                    hit = [k for k, i in enumerate(ids) if i == [int(want[0]), int(want[1])]]
+                    if hit:
+                        self.log["forced"] += 1
+                        return hit
+                    self.log["missed"].append(context.name)
+                return list(range(len(choices)))
+
+            def report_algorithms(self, contexts, choices):
+                for ctx, c in zip(contexts, choices):
+                    self.log["chosen"][ctx.name] = [int(c.algorithm_variant.implementation), int(c.algorithm_variant.tactic),
+                                                    float(getattr(c, "timing_msec", 0.0))]
+
+        selector = Selector()
+        config.algorithm_selector = selector
     tc_in = os.environ.get("TIMING_CACHE_IN")
     cache = config.create_timing_cache(open(tc_in, "rb").read() if tc_in else b"")
     config.set_timing_cache(cache, ignore_mismatch=False)
     plan = builder.build_serialized_network(network, config)
     if plan is None:
         raise RuntimeError("TensorRT did not build a compatible engine")
+    if selector is not None and os.environ.get("ALGO_LOG"):
+        json.dump(selector.log, open(os.environ["ALGO_LOG"], "w"))
+        print("algorithm log:", len(selector.log["chosen"]), "layers, forced", selector.log["forced"],
+              "missed", len(set(selector.log["missed"])), flush=True)
     try:
         with open(args.output + ".tcache", "wb") as handle:
             handle.write(config.get_timing_cache().serialize())
