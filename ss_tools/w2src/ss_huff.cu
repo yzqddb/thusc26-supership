@@ -139,8 +139,22 @@ __device__ __forceinline__ St unpack(int4 r) {
 // symbol starting at or after its end, which becomes rec[g + 1]. Only segments whose start state
 // changed are recomputed. Reads may race with the neighbour's update in the same pass; a pass in
 // which no state changes is a fixed point, which is what the host checks for.
+#ifndef SS_HUFF_STALE
+#define SS_HUFF_STALE 0
+#endif
+#ifndef SS_HUFF_ES
+#define SS_HUFF_ES 0
+#endif
+#ifndef SS_HUFF_ES_K
+#define SS_HUFF_ES_K 64
+#endif
+// Early stop (SS_HUFF_ES, lean step only): pass 1 records the state at every block start of each segment's decode
+// path. A later re-decode of the segment that reaches one of those states (same bit position, block-in-MCU, z = 0)
+// continues exactly as that path did, so it stops there and takes the path's end state and block count. The fixed
+// point and the counts are those of a full decode (simulated against a sequential decode on reference images).
 __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total,
-                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts) {
+                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts,
+                       unsigned* es_ck, unsigned char* es_n, int4* es_end, int* es_cnt, int es_stride) {
   int g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= total) return;
   if (!first_pass) {
@@ -164,11 +178,66 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
     bool last = j == im.nseg - 1;
     long long end = last ? im.nbits : (long long)(j + 1) * SS_HUFF_SEG_BITS;
     int nb = 0;
-#if SS_HUFF_LEAN
+#if SS_HUFF_STALE
+    const int4 start4 = pack(st);
+#endif
+#if SS_HUFF_LEAN && SS_HUFF_ES
+    const long long sbase = (long long)j * SS_HUFF_SEG_BITS;
+    if (first_pass) {
+      unsigned* L = es_ck + (size_t)g * SS_HUFF_ES_K;   // contiguous per segment: read back 4 at a time
+      int nc = 0;
+      while (st.p < end) {
+        unsigned look; const unsigned e = lean_entry(im, d, st, look);
+        if (st.z == 0) {
+          if (nc < SS_HUFF_ES_K) L[nc] = (unsigned)(st.p - sbase) | ((unsigned)st.blk << 12) | ((unsigned)nb << 15);
+          ++nc; ++nb;
+        }
+        lean_advance(st, e);
+      }
+      es_n[g] = (unsigned char)min(nc, SS_HUFF_ES_K); es_end[g] = pack(st); es_cnt[g] = nb;
+    } else {
+      // checkpoints in registers four at a time, the next four already loading (no load on the decode's critical path)
+      const uint4* L4 = reinterpret_cast<const uint4*>(es_ck + (size_t)g * SS_HUFF_ES_K);
+      const int nc = es_n[g];
+      const uint4 z4 = make_uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
+      uint4 c4 = nc > 0 ? L4[0] : z4, n4 = nc > 4 ? L4[1] : z4;
+      int k = 0;
+      while (st.p < end) {
+        unsigned look; const unsigned e = lean_entry(im, d, st, look);
+        if (st.z == 0 && k < nc) {
+          const unsigned off = (unsigned)(st.p - sbase);
+          unsigned ckv;
+          for (;;) {
+            const int r = k & 3;
+            ckv = r == 0 ? c4.x : r == 1 ? c4.y : r == 2 ? c4.z : c4.w;
+            if ((ckv & 4095u) >= off || k >= nc) break;
+            ++k;
+            if ((k & 3) == 0) { c4 = n4; n4 = k + 4 < nc ? L4[(k >> 2) + 1] : z4; }
+          }
+          if (k < nc && (ckv & 4095u) == off && (int)((ckv >> 12) & 7u) == st.blk) {
+            nb += es_cnt[g] - (int)(ckv >> 15);
+            st = unpack(es_end[g]);
+            break;
+          }
+        }
+        nb += st.z == 0;
+        lean_advance(st, e);
+      }
+    }
+#elif SS_HUFF_LEAN
     while (st.p < end) { unsigned look; const unsigned e = lean_entry(im, d, st, look); nb += st.z == 0; lean_advance(st, e); }
 #else
     int zz, s; unsigned v; bool started;
     while (st.p < end) { step(im, d, nbytes, st, zz, s, v, started); nb += started; }
+#endif
+#if SS_HUFF_STALE
+    // A newer start state was stored for this segment while it was being decoded (a chain from the left got
+    // here): that writer decodes the segment from the newer state, so this thread's result is stale and is
+    // not stored (a stale write would undo the newer one). Convergence is still a pass with no change.
+    if (!first_pass) {
+      const int4 now = volatile_load(rec + g);
+      if (now.x != start4.x || now.y != start4.y || now.z != start4.z || now.w != start4.w) return;
+    }
 #endif
     counts[g] = nb;
     if (last) return;
@@ -316,6 +385,12 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments) {
   ck(cudaMalloc((void**)&w->starts, max_segments * sizeof(int)));
   ck(cudaMalloc((void**)&w->flag, sizeof(int)));
   ck(cudaHostAlloc((void**)&w->flag_host, sizeof(int), 0));
+#if SS_HUFF_ES
+  ck(cudaMalloc((void**)&w->es_ck, (size_t)max_segments * SS_HUFF_ES_K * sizeof(unsigned)));
+  ck(cudaMalloc((void**)&w->es_n, max_segments));
+  ck(cudaMalloc((void**)&w->es_end, max_segments * sizeof(int4)));
+  ck(cudaMalloc((void**)&w->es_cnt, max_segments * sizeof(int)));
+#endif
 }
 
 void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total, short* out,
@@ -327,7 +402,8 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
   if (total > 0) {
     for (int k = 0; k < passes; ++k) {
       if (k == passes - 1) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
-      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts);
+      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts,
+                              w->es_ck, w->es_n, w->es_end, w->es_cnt, w->max_segments);
     }
   } else {
     cudaMemsetAsync(w->flag, 0, sizeof(int), st);

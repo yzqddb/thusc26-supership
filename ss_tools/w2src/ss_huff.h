@@ -43,6 +43,10 @@ struct SSHuffWork {
   unsigned char* dirty_a; unsigned char* dirty_b;
   int* counts; int* starts;
   int* flag; int* flag_host;
+  // early stop (SS_HUFF_ES): pass-1 decode path of each segment, as up to SS_HUFF_ES_K checkpoints
+  // (bit offset | block-in-MCU << 12 | blocks before << 15, [g * SS_HUFF_ES_K + k]), their count,
+  // and the pass-1 end state and block count
+  unsigned* es_ck = nullptr; unsigned char* es_n = nullptr; int4* es_end = nullptr; int* es_cnt = nullptr;
 };
 void ss_huff_alloc(SSHuffWork* w, int max_segments);
 // CPU: decode the symbols of one prepared image sequentially (no coefficients are stored) and record the
