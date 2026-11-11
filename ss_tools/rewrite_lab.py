@@ -8,7 +8,7 @@
    clamped at 0 afterwards (Max with a constant map) to give exactly the zero-padded result.
    A Pad whose only consumer is a convolution is folded into that convolution's pads.
 
-python rewrite_lab.py in.onnx out.onnx [ranges_in.json ranges_out.json]   (NO_LAB=1: padding only)"""
+python rewrite_lab.py in.onnx out.onnx [ranges_in.json ranges_out.json]   (NO_LAB=1: padding only; NO_PAD=1: LAB only)"""
 import json, os, sys
 import numpy as np, onnx
 from onnx import helper, numpy_helper, TensorProto
@@ -93,7 +93,7 @@ except Exception as e:
     print("shape inference failed:", e)
 cons = consumers(); prod = {o: n for n in g.node for o in n.output}
 pads_done = 0
-for pad in list(g.node):
+for pad in ([] if os.environ.get("NO_PAD") else list(g.node)):
     if pad.op_type != "Pad": continue
     p = val(pad.input[1]) if len(pad.input) > 1 else None
     if p is None and len(pad.input) > 1:  # pads computed by a chain of constant ops: evaluate that chain
