@@ -13,6 +13,8 @@ cd $HOME/supership/cpp/runtime && rm -f *.cu *.cpp *.c *.hpp *.h
 if [ -n "$SPLIT_G" ]; then
   cp $ENGINE_DIR/model_lean.engine $ENGINE_DIR/model_b.engine $ENGINE_DIR/model_b8.engine $HOME/supership/cpp/runtime/
   cp $ENGINE_DIR/libss_deform.so $HOME/supership/cpp/runtime/lib/libss_deform.so
+  # engines built with another TensorRT (build_split_engines.sh TRT_SITE=...) come with that version's lean runtime
+  for f in libnvinfer_lean.so.10 libnvinfer_vc_plugin.so.10; do [ -f $ENGINE_DIR/$f ] && cp $ENGINE_DIR/$f $HOME/supership/cpp/runtime/lib/$f; done
 else
   cp ${ENGINE:-$HOME/cands/fp16_576/model576q150_int8_qat.engine} $HOME/supership/cpp/runtime/model_lean.engine
 fi

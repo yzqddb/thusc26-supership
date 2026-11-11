@@ -15,17 +15,23 @@ PY=${PYTHON_BIN:-$HOME/venv/bin/python}; T=$HOME/supership/ss_tools; CAND=${CAND
 PL=${PLUGIN:-$CAND/runtime/lib/libss_deform.so}
 SITE=$($PY -c "import sysconfig;print(sysconfig.get_paths()['purelib'])"); libs=$SITE/tensorrt_libs
 for p in cudnn cublas cuda_runtime cuda_nvrtc nvjitlink cufft curand cusparse cusolver; do [ -d $SITE/nvidia/$p/lib ] && libs=$libs:$SITE/nvidia/$p/lib; done
+# TRT_SITE=site-packages of another TensorRT (tensorrt_bindings, tensorrt_libs, tensorrt_lean_libs; e.g. the 10.13.3
+# wheels the adopted engines are built with): the engines are built with it, the ONNX export still uses $PY's torch.
+TRT_PYPATH=""
+if [ -n "${TRT_SITE:-}" ]; then
+  TRT_PYPATH=$(mktemp -d); ln -s $TRT_SITE/tensorrt_bindings $TRT_PYPATH/tensorrt; ln -s $TRT_SITE/tensorrt_libs $TRT_PYPATH/tensorrt_libs
+  libs=$TRT_SITE/tensorrt_libs:$libs
+fi
 export LD_LIBRARY_PATH=$libs OMP_NUM_THREADS=1
 tmp=$(mktemp -d); trap "rm -rf $tmp" EXIT
 mkdir -p $OUT; cd $HOME/supership
-run() { $PY -c "import ctypes,runpy,sys; ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); runpy.run_path(sys.argv.pop(1),run_name='__main__')" \
-  $SITE/tensorrt_libs/libnvinfer.so.10 $PL $T/build_lean_engine.py --workspace-gb 4 "$@"; }
+run() { PYTHONPATH=$TRT_PYPATH $PY -c "import ctypes,runpy,sys; ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); ctypes.CDLL(sys.argv.pop(1),mode=ctypes.RTLD_GLOBAL); runpy.run_path(sys.argv.pop(1),run_name='__main__')" \
+  ${TRT_SITE:-$SITE}/tensorrt_libs/libnvinfer.so.10 $PL $T/build_lean_engine.py --workspace-gb 4 "$@"; }
 # A selects QA = SS_NUM_QUERIES (150) queries; the decoder B uses the first QB = B_QUERIES (120) of them. The top-k
 # is sorted by score, so B's first QB inputs are exactly the top-QB selection of a QB-query model.
-QA=${SS_NUM_QUERIES:-150}; QB=${B_QUERIES:-120}
+QA=${SS_NUM_QUERIES:-150}; QB=${B_QUERIES:-140}
 for N in 8 $((8 * G)); do
-  for Q in $QA $QB; do
-    [ $Q = $QB ] && [ $N = 8 ] && [ $QA = $QB ] && continue
+  for Q in $(printf "%s\n" $QA $QB | sort -u); do
     rm -f $tmp/orig$N.onnx $tmp/fused$N.onnx $tmp/native$N.onnx   # the 150- and 120-query exports reuse these names
     QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=$Q $PY $T/qat_export.py $CKPT $tmp/orig$N.onnx $N
     $PY $T/rewrite_deform_onnx.py $tmp/orig$N.onnx $tmp/fused$N.onnx

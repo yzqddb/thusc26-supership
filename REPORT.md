@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，5 次中位数） | — | **0.0494 s**（两组 5 次中位数 0.04943 / 0.04963） |
 | `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.18 s |
-| 参考集 AP50 | 0.7935 | 0.7863（基线的 99.1%） |
-| 验证集 AP50 | 0.9170 | 0.9004（基线的 98.2%，正式 worker 实测，`ss_tools/worker_val.sh`） |
+| 参考集 AP50 | 0.7935 | 0.7876（基线的 99.3%） |
+| 验证集 AP50 | 0.9170 | 0.8999（基线的 98.1%，门槛 0.89866；正式 worker 实测，`ss_tools/worker_val.sh`） |
 
 输出文件只打开一次，写完全部结果后关闭，之后不再访问；程序退出码为 0。
 
@@ -86,6 +86,7 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | （以下在新集群上测：同型 4090，驱动 525，同一版本这里 close 约 0.0505 s）Huffman 的两个按图扫描 kernel（`k_scan`、`k_dc`）线程块 1024 → 512（`SS_SCAN_T`）：它们在低优先级 stream 上与推理并行，1024 线程的块要等到某个 SM 空出 32 个 warp 才能开始，整组解码因此晚完成。诊断：去掉 `k_dc`（输出错误）端到端快约 1.5 ms，而把它的工作挪到别处（`SS_HUFF_DCFOLD` 1 / 2，系数逐值相同）都不更快，说明代价是它的延迟而不是计算量。输出逐字节相同；交替 16 轮 13 轮更快，平均 −0.36 ms（256 线程不稳定，128 更慢） | 新集群 0.0505 → **0.0502 s**（两组 5 次中位数 0.05028 / 0.05018） |
 | 写系数的 `k_write` 线程块 128 → 256（`SS_WRITE_T`）：输出逐字节相同；交替 22 轮 17 轮更快，平均 −0.24 ms（64 线程无明显差别） | 新集群三组 5 次中位数 0.0501 / 0.0506 / 0.0502 s |
 | decoder 每 8 批（64 张）跑一次（原 4 批）：B64 0.687 ms 对 2×B32 0.838 ms；200 张 = 3 组 + 最后 1 批（仍是 batch 8 的 B）。此前每 8 批更慢是因为当时 B 本身慢（插件 v2、150 query）。参考集 0.7863、val 0.9004（原 0.7862 / 0.9006，B64 引擎的 FP16 舍入不同；每 6 批的 B48 输出与 B64 逐字节相同）。交替 6 轮 5 轮更快，平均 −0.45 ms；每 5 / 6 / 12 批：持平 / −0.48 / 不如 8 | 新集群 **0.0496 / 0.0493 s**（两组 5 次中位数） |
+| 三个引擎改用 TensorRT 10.13.3 构建，worker 换用 10.13 的 lean 运行库（worker 本身不变）：encoder 部分 1.568 → 1.489 ms/批（10.13 融合得更多，229 → 179 层；INT8 张量仍全在训练并集内；两次构建精度完全相同）。10.13 下 decoder 用 120 个 query 时 val 0.8988，只比门槛 0.89866 高 0.0001，因此改用 A 选出的前 140 个（val 0.8999、参考集 0.7876；135 个 0.8994，150 个 0.8998）。交替 6 轮全部更快，平均 −0.71 ms（120 个 query 时 −1.19 ms） | 新集群 **0.0489 / 0.0489 s**（两组 5 次中位数） |
 
 官方脚本计时包含进程退出。该服务器上任何 CUDA 进程退出都要约 0.07–0.1 s（驱动经 GSP 释放上下文资源，
 锁页内存约 0.4 ms/MB）。按 close 口径优化后 worker 使用 4 条硬件队列（close 时刻与 8 条相同、比 1 条快约
@@ -181,6 +182,7 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 | 流优先级分 6 档（`patch_prioenv.py`，`SS_PRIO_INFER/PREP/HUFF`）：预处理降到 3 档或 1 档、Huffman 升到 2 档、预处理 3 + Huffman 1 | 交替 5 轮均值 0.05022–0.05028 s，默认 0.05036 s | 差别在噪声内，未采用（不设环境变量时行为不变） |
 | 在拆分流水线上重扫（新集群，decoder 每 8 批）：`CUDA_DEVICE_MAX_CONNECTIONS` 2 / 8（现 4），首组 16 张（现 8），第二组 8 张（现 16），输出阈值 0.03 / 0.05（现 0.02） | 2 条慢 0.67 ms；其余与现设置差 ±0.12 ms 以内 | 保持现设置 |
 | decoder 只用第 1 层并做无标注蒸馏（`ss_tools/distill_l1.py`：冻结 A 的全部部分，只训 B 里第 1 层及其头，拟合两层输出） | 1 层的 B32 0.419 → 0.247 ms，端到端快约 1.0 ms；不训练时参考集 0.7577、val 0.8890 | 蒸馏不收敛：学习率 5e-5 以上精度只降不升，单批 16 张都拟合不了；一层做不出第二层的修正 |
+| TensorRT 10.16.1 构建三个引擎 | encoder 部分 1.554 ms/批（10.13：1.489，10.7：1.568） | 不如 10.13 |
 
 参考集与隐藏测试集来自同一测试池（均为 1024×1024），验证集图像更小（多为 930×930），
 压缩方案在参考集上的精度损失明显更大，因此选模型同时要求验证集与参考集都不低于基线的 98%。
@@ -193,7 +195,11 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
   - `torch==2.5.1`、`torchvision==0.20.1`、`tensorrt-cu12==10.7.0`、`onnxruntime-gpu==1.22.0`、`onnx==1.23.2`、
     `onnxsim`、`PyTurboJPEG`、`faster-coco-eval>=1.6.5`、`numpy<2.2`、`transformers`、`tensorboard`、`calflops`
   - 仅离线量化实验用：`nvidia-modelopt==0.48.0`（`--no-deps` 安装）
-- CUDA 工具链：服务器自带 `/usr/local/cuda-12.8`（nvcc，仅用于编译）
+- CUDA 工具链：服务器自带 `/usr/local/cuda-12.8`（nvcc，仅用于编译）；新集群上是 `/data/supership_20261110/cuda-12.8`
+- 引擎构建与运行时：TensorRT **10.13.3.9**（`tensorrt-cu12-libs`、`tensorrt-cu12-bindings`、`tensorrt-lean-cu12-libs` 10.13.3.9，
+  从清华源安装到单独的 venv `/data/trt1013`；`build_split_engines.sh` 用 `TRT_SITE=/data/trt1013/lib/python3.10/site-packages` 构建，
+  ONNX 导出仍用 `/data/venv310`（torch 2.5.1））。worker 使用 10.13 的 `libnvinfer_lean.so.10` / `libnvinfer_vc_plugin.so.10`
+  （随引擎放在 `cands/fp16_576/split`，`build_final.sh` 一并复制）
 - libjpeg-turbo 3.1.3：`runtime/lib/libturbojpeg.so.0`、`libjpeg.so.8`，头文件在 `runtime/include`
 - TensorRT 10.7 头文件：`runtime/include/trt`（NVIDIA/TensorRT v10.7.0）
 
