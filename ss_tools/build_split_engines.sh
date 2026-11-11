@@ -68,4 +68,5 @@ export IO_HALF=1 IO_INT8_MAPS=1 IO_INT8_SKIP=${IO_INT8_SKIP-pan_blocks.1} DETAIL
 INT8_PLUGIN=1 run --model $tmp/B8.onnx --output $OUT/model_b8.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
 INT8_PLUGIN=1 run --model $tmp/B$((8 * G)).onnx --output $OUT/model_b.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
 TIMING_CACHE_IN=${TIMING_CACHE_A:-} INT8_AIFI=1 run --model $tmp/A8.onnx --output $OUT/model_lean.engine --optimization-level ${LEVEL:-5} --tensor-ranges $tmp/ranges.json
+cp $tmp/ranges.json $OUT/ranges.json   # the (tied) ranges all three engines were built with
 echo "Built $OUT (group of $G batches)"
