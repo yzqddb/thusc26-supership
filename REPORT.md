@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，5 次中位数） | — | **0.0494 s**（两组 5 次中位数 0.04943 / 0.04963） |
 | `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.18 s |
-| 参考集 AP50 | 0.7935 | 0.7862（基线的 99.1%） |
-| 验证集 AP50 | 0.9170 | 0.9006（基线的 98.2%，正式 worker 实测，`ss_tools/worker_val.sh`） |
+| 参考集 AP50 | 0.7935 | 0.7863（基线的 99.1%） |
+| 验证集 AP50 | 0.9170 | 0.9004（基线的 98.2%，正式 worker 实测，`ss_tools/worker_val.sh`） |
 
 输出文件只打开一次，写完全部结果后关闭，之后不再访问；程序退出码为 0。
 
@@ -42,7 +42,7 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
    **拆分推理**（`ss_tools/patch_split.py`，`ss_tools/split_ab.py`）：模型按原计算顺序分成两个引擎。
    A（batch 8，INT8 backbone + encoder）：图像 → 三个 encoder 特征图 + top-k 选出的 query 向量与 anchor；
    B（FP16）：decoder 两层、检测头与后处理。decoder 是一长串很小的 kernel，耗时几乎不随 batch 变化
-   （batch 8 一次 0.33 ms，batch 32 一次 0.58 ms），所以 A 每 8 张跑一次，B 每 4 批（32 张）跑一次；
+   （现在 batch 8 一次 0.27 ms，batch 64 一次 0.69 ms），所以 A 每 8 张跑一次，B 每 8 批（64 张）跑一次；
    最后不足一组且只有一批时用 batch 8 的 B。A 的输出直接写进 B 的输入缓冲的对应位置（每个位置一个捕获好的
    CUDA graph），两个较大的特征图以 INT8（TensorRT 的 32 通道分块布局）原样跨过引擎边界，由采样插件
    版本 3（`ss_tools/w2src/ss_deform_plugin3.cu`）直接读取，最小的特征图保持 FP16（与量化训练的 INT8 位置一致）。
@@ -85,6 +85,7 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
 | 输出分数阈值 0.01 → 0.02（run.sh 默认）：框数和文件大小减半（2.9 → 1.4 MB），参考集 AP50 0.7866 → 0.7862、val 不变。这台虚拟机上往新文件写数据只有约 0.4 GB/s（写进页缓存的新页），最后一组 4 批的格式化和写文件会排到最后一批之后；文件变小后尾部变短、波动也变小 | **0.0494 s** |
 | （以下在新集群上测：同型 4090，驱动 525，同一版本这里 close 约 0.0505 s）Huffman 的两个按图扫描 kernel（`k_scan`、`k_dc`）线程块 1024 → 512（`SS_SCAN_T`）：它们在低优先级 stream 上与推理并行，1024 线程的块要等到某个 SM 空出 32 个 warp 才能开始，整组解码因此晚完成。诊断：去掉 `k_dc`（输出错误）端到端快约 1.5 ms，而把它的工作挪到别处（`SS_HUFF_DCFOLD` 1 / 2，系数逐值相同）都不更快，说明代价是它的延迟而不是计算量。输出逐字节相同；交替 16 轮 13 轮更快，平均 −0.36 ms（256 线程不稳定，128 更慢） | 新集群 0.0505 → **0.0502 s**（两组 5 次中位数 0.05028 / 0.05018） |
 | 写系数的 `k_write` 线程块 128 → 256（`SS_WRITE_T`）：输出逐字节相同；交替 22 轮 17 轮更快，平均 −0.24 ms（64 线程无明显差别） | 新集群三组 5 次中位数 0.0501 / 0.0506 / 0.0502 s |
+| decoder 每 8 批（64 张）跑一次（原 4 批）：B64 0.687 ms 对 2×B32 0.838 ms；200 张 = 3 组 + 最后 1 批（仍是 batch 8 的 B）。此前每 8 批更慢是因为当时 B 本身慢（插件 v2、150 query）。参考集 0.7863、val 0.9004（原 0.7862 / 0.9006，B64 引擎的 FP16 舍入不同；每 6 批的 B48 输出与 B64 逐字节相同）。交替 6 轮 5 轮更快，平均 −0.45 ms；每 5 / 6 / 12 批：持平 / −0.48 / 不如 8 | 新集群 **0.0496 / 0.0493 s**（两组 5 次中位数） |
 
 官方脚本计时包含进程退出。该服务器上任何 CUDA 进程退出都要约 0.07–0.1 s（驱动经 GSP 释放上下文资源，
 锁页内存约 0.4 ms/MB）。按 close 口径优化后 worker 使用 4 条硬件队列（close 时刻与 8 条相同、比 1 条快约
@@ -193,9 +194,9 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 - libjpeg-turbo 3.1.3：`runtime/lib/libturbojpeg.so.0`、`libjpeg.so.8`，头文件在 `runtime/include`
 - TensorRT 10.7 头文件：`runtime/include/trt`（NVIDIA/TensorRT v10.7.0）
 
-构建：`bash ss_tools/build_final.sh`（生成 `cpp/runtime/`：worker（`SPLIT_G=4`）、TensorRT lean 运行库、
+构建：`bash ss_tools/build_final.sh`（生成 `cpp/runtime/`：worker（`SPLIT_G=8`）、TensorRT lean 运行库、
 采样插件、libjpeg-turbo，并从 `~/cands/fp16_576/split` 复制三个引擎与插件库）；三个引擎由
-`bash ss_tools/build_split_engines.sh weights/qat_int8_e8.pth OUTDIR 4` 构建，插件库由
+`bash ss_tools/build_split_engines.sh weights/qat_int8_e8.pth OUTDIR 8` 构建，插件库由
 `bash ss_tools/build_deform_plugin.sh OUT.so` 构建。单引擎版本（`SPLIT_G= bash ss_tools/build_final.sh`）的
 `model_lean.engine` 由 `bash ss_tools/build_engine.sh OUT`
 构建（576 输入、150 query、前 2 个 decoder 层、deformable 融合 + 特征图视图改写、optimization level 5；

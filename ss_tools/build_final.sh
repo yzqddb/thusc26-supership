@@ -4,7 +4,7 @@
 # ENGINE_DIR (built by ss_tools/build_split_engines.sh and ss_tools/build_deform_plugin.sh).
 # SPLIT_G= (empty) builds the single-engine worker with ENGINE as model_lean.engine instead.
 set -e
-SPLIT_G=${SPLIT_G-4}
+SPLIT_G=${SPLIT_G-8}
 ENGINE_DIR=${ENGINE_DIR:-$HOME/cands/fp16_576/split}
 SPLIT_G=$SPLIT_G MODEL_SIZE=576 HUFF_CHUNK=${HUFF_CHUNK:-16} OUTDIR=$HOME/cands/w_final bash $HOME/supership/ss_tools/build_w3.sh
 rm -rf $HOME/supership/cpp && mkdir -p $HOME/supership/cpp

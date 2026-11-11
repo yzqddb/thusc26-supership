@@ -10,7 +10,7 @@
 # ENGINE.tcache; TIMING_CACHE_A=file rebuilds A with the layer timings of an earlier build (the builder's
 # choices vary by several percent from build to build).
 set -euo pipefail
-CKPT=$(readlink -f "$1"); OUT=$(readlink -f "$2"); G=${3:-4}
+CKPT=$(readlink -f "$1"); OUT=$(readlink -f "$2"); G=${3:-8}
 PY=${PYTHON_BIN:-$HOME/venv/bin/python}; T=$HOME/supership/ss_tools; CAND=${CAND:-$HOME/cands/fp16_576}
 PL=${PLUGIN:-$CAND/runtime/lib/libss_deform.so}
 SITE=$($PY -c "import sysconfig;print(sysconfig.get_paths()['purelib'])"); libs=$SITE/tensorrt_libs
@@ -26,6 +26,7 @@ QA=${SS_NUM_QUERIES:-150}; QB=${B_QUERIES:-120}
 for N in 8 $((8 * G)); do
   for Q in $QA $QB; do
     [ $Q = $QB ] && [ $N = 8 ] && [ $QA = $QB ] && continue
+    rm -f $tmp/orig$N.onnx $tmp/fused$N.onnx $tmp/native$N.onnx   # the 150- and 120-query exports reuse these names
     QFP=1 SS_EVAL_IDX=${SS_EVAL_IDX:-1} SS_NUM_QUERIES=$Q $PY $T/qat_export.py $CKPT $tmp/orig$N.onnx $N
     $PY $T/rewrite_deform_onnx.py $tmp/orig$N.onnx $tmp/fused$N.onnx
     SS_PLUGIN_VERSION=3 $PY $T/rewrite_value_view.py $tmp/fused$N.onnx $tmp/native$N.onnx --native
