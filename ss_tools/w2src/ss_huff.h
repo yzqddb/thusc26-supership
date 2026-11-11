@@ -43,6 +43,8 @@ struct SSHuffWork {
   unsigned char* dirty_a; unsigned char* dirty_b;
   int* counts; int* starts;
   int* flag; int* flag_host;
+  // SS_HUFF_DCFOLD: per-segment DC difference sums (Y, Cb, Cr) and the DC predictors at each segment start
+  int4* dcsum = nullptr; int4* dcstart = nullptr;
   // multi-phase early stop (SS_HUFF_ES builds, ss_huff_launch_mp): per-phase checkpoints and their counts,
   // merged checkpoints per segment, and each phase path's end state and block count
   unsigned* es_l1 = nullptr; unsigned char* es_n1 = nullptr;

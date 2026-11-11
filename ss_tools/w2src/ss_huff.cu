@@ -1,5 +1,6 @@
 // Parallel Huffman decoding of baseline 4:2:0 JPEG scans on the GPU.
 #include "ss_huff.h"
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -142,8 +143,24 @@ __device__ __forceinline__ St unpack(int4 r) {
 #ifndef SS_HUFF_STALE
 #define SS_HUFF_STALE 0
 #endif
+// SS_HUFF_DCFOLD: DC prediction without a separate pass over all blocks. The synchronisation passes, which decode
+// every symbol of a segment from its start state anyway, also sum the decoded DC differences per component (stored
+// with the block count); k_scan turns them into each segment's DC predictors (exclusive prefix per image and
+// component, in decode order) and k_write stores absolute DC values (int running sum cast to int16, as k_dc did).
+// Every DC symbol belongs to the one segment that decodes it in both places, so each block gets k_dc's value.
+#ifndef SS_HUFF_DCFOLD
+#define SS_HUFF_DCFOLD 0
+#endif
+// DC difference of a DC symbol from its combined-table entry and the lookahead it was read from
+__device__ __forceinline__ int dc_diff(const unsigned char* d, long long p, unsigned e, unsigned look) {
+  const int sbits = (int)(e >> 12);
+  if (!sbits) return 0;
+  const int len = (int)(e & 31) - sbits;
+  const unsigned v = (len + sbits <= 32) ? ((look << len) >> (32 - sbits)) : (peek32(d, 0, p + len) >> (32 - sbits));
+  return extend(v, sbits);
+}
 __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total,
-                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts) {
+                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts, int4* dcsum) {
   int g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= total) return;
   if (!first_pass) {
@@ -170,7 +187,18 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
 #if SS_HUFF_STALE
     const int4 start4 = pack(st);
 #endif
-#if SS_HUFF_LEAN
+#if SS_HUFF_LEAN && SS_HUFF_DCFOLD == 1
+    int dy = 0, dcb = 0, dcr = 0;
+    while (st.p < end) {
+      unsigned look; const unsigned e = lean_entry(im, d, st, look);
+      if (st.z == 0) {
+        ++nb;
+        const int dv = dc_diff(d, st.p, e, look);
+        if (st.blk < 4) dy += dv; else if (st.blk == 4) dcb += dv; else dcr += dv;
+      }
+      lean_advance(st, e);
+    }
+#elif SS_HUFF_LEAN
     while (st.p < end) { unsigned look; const unsigned e = lean_entry(im, d, st, look); nb += st.z == 0; lean_advance(st, e); }
 #else
     int zz, s; unsigned v; bool started;
@@ -186,6 +214,11 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
     }
 #endif
     counts[g] = nb;
+#if SS_HUFF_LEAN && SS_HUFF_DCFOLD == 1
+    dcsum[g] = make_int4(dy, dcb, dcr, 0);
+#else
+    (void)dcsum;
+#endif
     if (last) return;
     int4 r = pack(st);
     int4 old = volatile_load(rec + g + 1);
@@ -353,16 +386,43 @@ __global__ void k_copy_first(const SSHuffImage* imgs, int n, int4* a, int4* b) {
   a[s0] = z; b[s0] = z;
 }
 
-// Exclusive scan of counts within each image (one thread block per image).
-__global__ void k_scan(const SSHuffImage* imgs, const int* counts, int* starts) {
+#ifndef SS_SCAN_T
+#define SS_SCAN_T 512   // threads per block of the per-image scans (k_scan, k_dc); 1024-thread blocks of the
+                         // low-priority Huffman stream wait long for a free SM next to the inference (end to end 0.36 ms slower)
+#endif
+// Exclusive scan of counts within each image (one thread block per image); with dcsum (SS_HUFF_DCFOLD) also of
+// the per-component DC difference sums, into dcstart.
+__global__ void k_scan(const SSHuffImage* imgs, const int* counts, int* starts, const int4* dcsum = nullptr, int4* dcstart = nullptr) {
   const SSHuffImage& im = imgs[blockIdx.x];
-  __shared__ int part[1024];
-  int t = threadIdx.x, n = im.nseg, per = (n + 1023) / 1024;
+  if (dcsum) {
+    __shared__ int4 part4[1024];
+    const int t = threadIdx.x, n = im.nseg, per = (n + 1023) / 1024;
+    const int b = t * per, e = min(n, b + per);
+    int4 sum = make_int4(0, 0, 0, 0);
+    for (int k = b; k < e; ++k) { const int4 q = dcsum[im.seg0 + k]; sum.x += counts[im.seg0 + k]; sum.y += q.x; sum.z += q.y; sum.w += q.z; }
+    part4[t] = sum;
+    __syncthreads();
+    for (int off = 1; off < 1024; off <<= 1) {
+      const int4 x = t >= off ? part4[t - off] : make_int4(0, 0, 0, 0);
+      __syncthreads();
+      part4[t].x += x.x; part4[t].y += x.y; part4[t].z += x.z; part4[t].w += x.w;
+      __syncthreads();
+    }
+    int4 run = make_int4(part4[t].x - sum.x, part4[t].y - sum.y, part4[t].z - sum.z, part4[t].w - sum.w);
+    for (int k = b; k < e; ++k) {
+      starts[im.seg0 + k] = run.x; dcstart[im.seg0 + k] = make_int4(run.y, run.z, run.w, 0);
+      const int4 q = dcsum[im.seg0 + k];
+      run.x += counts[im.seg0 + k]; run.y += q.x; run.z += q.y; run.w += q.z;
+    }
+    return;
+  }
+  __shared__ int part[SS_SCAN_T];
+  int t = threadIdx.x, n = im.nseg, per = (n + SS_SCAN_T - 1) / SS_SCAN_T;
   int b = t * per, e = min(n, b + per), sum = 0;
   for (int k = b; k < e; ++k) sum += counts[im.seg0 + k];
   part[t] = sum;
   __syncthreads();
-  for (int off = 1; off < 1024; off <<= 1) {
+  for (int off = 1; off < SS_SCAN_T; off <<= 1) {
     int x = t >= off ? part[t - off] : 0;
     __syncthreads();
     part[t] += x;
@@ -384,7 +444,9 @@ __device__ __forceinline__ short* block_ptr(short* base, const SSHuffImage& im, 
 
 // Decode again and write coefficients (DC as differences) into zero-initialised payloads.
 __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total,
-                        const int4* rec, const int* starts, short* out, size_t stride) {
+                        const int4* rec, const int* starts, short* out, size_t stride, int nostore = 0,
+                        const int4* dcstart = nullptr, int4* dcseg = nullptr) {
+  unsigned acc = 0;
   // de-zigzag through shared memory: threads of a warp index the table at different positions,
   // which the constant cache would serialise
   __shared__ unsigned char zzs[64];
@@ -404,20 +466,35 @@ __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_
   int cur = starts[g] - 1;  // most recently started block
   short* blk = (st.z > 0 && cur >= 0 && cur < total_blocks) ? block_ptr(base, im, cur) : nullptr;
 #if SS_HUFF_LEAN
+  // with dcstart (SS_HUFF_DCFOLD=1): absolute DC values from this segment's predictors; with dcseg
+  // (SS_HUFF_DCFOLD=2): DC values relative to the segment start, and the segment's totals into dcseg[g]
+  // (k_dcfix adds the earlier segments' totals afterwards). k_dc is not run in either case.
+  const bool fold = dcstart != nullptr || dcseg != nullptr;
+  int4 pred = dcstart ? dcstart[g] : make_int4(0, 0, 0, 0);
   while (st.p < end) {
     unsigned look; const unsigned e = lean_entry(im, d, st, look);
     const int tot = (int)(e & 31), adv = (int)((e >> 5) & 127), s = (int)(e >> 12);
     const bool isdc = st.z == 0;
     if (isdc) { ++cur; blk = cur < total_blocks ? block_ptr(base, im, cur) : nullptr; }
+    if (isdc && fold) {
+      const int dv = dc_diff(d, st.p, e, look);
+      int dcv;
+      if (st.blk < 4) dcv = (pred.x += dv); else if (st.blk == 4) dcv = (pred.y += dv); else dcv = (pred.z += dv);
+      if (blk) blk[0] = (short)dcv;
+      lean_advance(st, e);
+      continue;
+    }
     const int zz = st.z + adv - 1;                 // DC: 0; AC value: position after the zero run
     if (s && zz < 64 && blk) {
       const int len = tot - s;
       // code and value bits fit in the 32 lookahead bits except for 16-bit codes with long values
       const unsigned v = (len + s <= 32) ? ((look << len) >> (32 - s)) : (peek32(d, 0, st.p + len) >> (32 - s));
-      blk[zzs[zz]] = (short)extend(v, s);
+      if (nostore) acc = acc * 31u + (unsigned)extend(v, s) + zzs[zz]; else blk[zzs[zz]] = (short)extend(v, s);
     }
     lean_advance(st, e);
   }
+  if (nostore && acc == 0x9e3779b9u) out[0] = 1;   // keeps the decode (diagnostics only)
+  if (dcseg) dcseg[g] = pred;
   (void)nbytes;
 #else
   int zz, s; unsigned v; bool started;
@@ -429,19 +506,57 @@ __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_
 #endif
 }
 
+// SS_HUFF_DCFOLD=2: exclusive prefix of the segments' DC totals within each image (one thread block per image)
+__global__ void k_dcscan(const SSHuffImage* imgs, const int4* dcseg, int4* dcpre) {
+  const SSHuffImage& im = imgs[blockIdx.x];
+  __shared__ int4 part[1024];
+  const int t = threadIdx.x, n = im.nseg, per = (n + 1023) / 1024, b = t * per, e = min(n, b + per);
+  int4 sum = make_int4(0, 0, 0, 0);
+  for (int k = b; k < e; ++k) { const int4 q = dcseg[im.seg0 + k]; sum.x += q.x; sum.y += q.y; sum.z += q.z; }
+  part[t] = sum;
+  __syncthreads();
+  for (int off = 1; off < 1024; off <<= 1) {
+    const int4 x = t >= off ? part[t - off] : make_int4(0, 0, 0, 0);
+    __syncthreads();
+    part[t].x += x.x; part[t].y += x.y; part[t].z += x.z;
+    __syncthreads();
+  }
+  int4 run = make_int4(part[t].x - sum.x, part[t].y - sum.y, part[t].z - sum.z, 0);
+  for (int k = b; k < e; ++k) { dcpre[im.seg0 + k] = run; const int4 q = dcseg[im.seg0 + k]; run.x += q.x; run.y += q.y; run.z += q.z; }
+}
+// SS_HUFF_DCFOLD=2: one thread per segment adds the earlier segments' DC totals to the blocks that start in it
+// (int16 wrap-around, so the result equals k_dc's int running sum cast to int16)
+__global__ void k_dcfix(const SSHuffImage* imgs, int n, int total, const int* starts, const int* counts, const int4* dcpre,
+                        short* out, size_t stride) {
+  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= total) return;
+  const int i = image_of(imgs, n, g);
+  const SSHuffImage& im = imgs[i];
+  const int4 pre = dcpre[g];
+  if (pre.x == 0 && pre.y == 0 && pre.z == 0) return;
+  const int total_blocks = (im.width / 16) * (im.height / 16) * 6;
+  short* base = out + (size_t)i * stride;
+  const int b0 = starts[g], b1 = min(b0 + counts[g], total_blocks);
+  for (int bi = b0; bi < b1; ++bi) {
+    const int j = bi % 6;
+    short* p = block_ptr(base, im, bi);
+    p[0] = (short)(p[0] + (j < 4 ? pre.x : j == 4 ? pre.y : pre.z));
+  }
+}
+
 // DC prediction: cumulative sum of DC differences per component in decode order.
 __global__ void k_dc(const SSHuffImage* imgs, short* out, size_t stride) {
   int i = blockIdx.x, comp = blockIdx.y;
   const SSHuffImage& im = imgs[i];
   short* base = out + (size_t)i * stride;
   int nM = (im.width / 16) * (im.height / 16), n = comp == 0 ? 4 * nM : nM;
-  __shared__ int part[1024];
-  int t = threadIdx.x, per = (n + 1023) / 1024, b = t * per, e = min(n, b + per), sum = 0;
+  __shared__ int part[SS_SCAN_T];
+  int t = threadIdx.x, per = (n + SS_SCAN_T - 1) / SS_SCAN_T, b = t * per, e = min(n, b + per), sum = 0;
   auto bi_of = [&](int k) { return comp == 0 ? (k / 4) * 6 + (k % 4) : k * 6 + 3 + comp; };
   for (int k = b; k < e; ++k) sum += block_ptr(base, im, bi_of(k))[0];
   part[t] = sum;
   __syncthreads();
-  for (int off = 1; off < 1024; off <<= 1) {
+  for (int off = 1; off < SS_SCAN_T; off <<= 1) {
     int x = t >= off ? part[t - off] : 0;
     __syncthreads();
     part[t] += x;
@@ -477,6 +592,8 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments) {
   ck(cudaMalloc((void**)&w->starts, max_segments * sizeof(int)));
   ck(cudaMalloc((void**)&w->flag, sizeof(int)));
   ck(cudaHostAlloc((void**)&w->flag_host, sizeof(int), 0));
+  ck(cudaMalloc((void**)&w->dcsum, max_segments * sizeof(int4)));
+  ck(cudaMalloc((void**)&w->dcstart, max_segments * sizeof(int4)));
 #if SS_HUFF_ES && SS_HUFF_LEAN
   ck(cudaMalloc((void**)&w->es_l1, (size_t)max_segments * 6 * SS_ES_K1 * sizeof(unsigned)));
   ck(cudaMalloc((void**)&w->es_n1, (size_t)max_segments * 6));
@@ -487,25 +604,47 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments) {
 #endif
 }
 
+#ifndef SS_HUFF_SYNC_T
+#define SS_HUFF_SYNC_T 128
+#endif
 void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total, short* out,
                     size_t ostride, SSHuffWork* w, int passes, cudaStream_t st) {
   const int T = 128, G = (total + T - 1) / T;
-  cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
+#ifdef SS_HUFF_DIAG
+  // diagnostics only (wrong output): SS_HUFF_DIAG bits skip 1 = buffer clearing, 2 = coefficient writing,
+  // 4 = synchronisation passes after the first, 8 = the first pass too, 16 = DC prediction, 32 = coefficient stores only
+  static const int diag = std::getenv("SS_HUFF_DIAG") ? std::atoi(std::getenv("SS_HUFF_DIAG")) : 0;
+#else
+  const int diag = 0;
+#endif
+  if (!(diag & 1)) cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
   k_copy_first<<<(n + 127) / 128, 128, 0, st>>>(imgs, n, w->rec_a, w->rec_b);
   int4* cur = w->rec_a;
   if (total > 0) {
     for (int k = 0; k < passes; ++k) {
       if (k == passes - 1) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
-      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts);
+      if ((k == 0 && (diag & 8)) || (k > 0 && (diag & 4))) continue;
+      k_sync<<<(total + SS_HUFF_SYNC_T - 1) / SS_HUFF_SYNC_T, SS_HUFF_SYNC_T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts, w->dcsum);
     }
+    if (diag & 12) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
   } else {
     cudaMemsetAsync(w->flag, 0, sizeof(int), st);
   }
   cudaMemcpyAsync(w->flag_host, w->flag, sizeof(int), cudaMemcpyDeviceToHost, st);
   if (total > 0) {
-    k_scan<<<n, 1024, 0, st>>>(imgs, w->counts, w->starts);
-    k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride);
-    k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
+#if SS_HUFF_LEAN && SS_HUFF_DCFOLD == 1
+    k_scan<<<n, 1024, 0, st>>>(imgs, w->counts, w->starts, w->dcsum, w->dcstart);
+    if (!(diag & 2)) k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride, (diag & 32) ? 1 : 0, w->dcstart);
+#elif SS_HUFF_LEAN && SS_HUFF_DCFOLD == 2
+    k_scan<<<n, SS_SCAN_T, 0, st>>>(imgs, w->counts, w->starts);
+    if (!(diag & 2)) k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride, (diag & 32) ? 1 : 0, nullptr, w->dcsum);
+    k_dcscan<<<n, 1024, 0, st>>>(imgs, w->dcsum, w->dcstart);
+    k_dcfix<<<G, T, 0, st>>>(imgs, n, total, w->starts, w->counts, w->dcstart, out, ostride);
+#else
+    k_scan<<<n, SS_SCAN_T, 0, st>>>(imgs, w->counts, w->starts);
+    if (!(diag & 2)) k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride, (diag & 32) ? 1 : 0);
+    if (!(diag & 16)) k_dc<<<dim3(n, 3), SS_SCAN_T, 0, st>>>(imgs, out, ostride);
+#endif
   }
   k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
 }
@@ -529,9 +668,9 @@ void ss_huff_launch_mp(const SSHuffImage* imgs, const unsigned char* raw, size_t
 #endif
   }
   cudaMemcpyAsync(w->flag_host, w->flag, sizeof(int), cudaMemcpyDeviceToHost, st);
-  k_scan<<<n, 1024, 0, st>>>(imgs, w->counts, w->starts);
+  k_scan<<<n, SS_SCAN_T, 0, st>>>(imgs, w->counts, w->starts);
   k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, w->rec_a, w->starts, out, ostride);
-  k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
+  k_dc<<<dim3(n, 3), SS_SCAN_T, 0, st>>>(imgs, out, ostride);
   k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
 #else
   (void)nph;
@@ -551,7 +690,7 @@ void ss_huff_launch_presync(const SSHuffImage* imgs, const unsigned char* raw, s
       cudaMemcpyAsync(w->starts, starts, (size_t)total * sizeof(int), cudaMemcpyHostToDevice, st);
     }
     k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, w->rec_a, w->starts, out, ostride);
-    k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
+    k_dc<<<dim3(n, 3), SS_SCAN_T, 0, st>>>(imgs, out, ostride);
   }
   k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
 }
