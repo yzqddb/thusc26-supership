@@ -9,6 +9,9 @@
 #define PASS1_BITS 2
 #define DESCALE(x, n) (((x) + (1LL << ((n) - 1))) >> (n))
 
+#ifndef SS_IDCT_T
+#define SS_IDCT_T 128
+#endif
 static __device__ __forceinline__ uint8_t range_limit(long long v) {
   int x = (int)(v & 1023);
   x = (x ^ 512) - 512;
@@ -317,7 +320,7 @@ extern "C" cudaError_t ss_launch_coef(const uint8_t* const* inputs, uint8_t* out
                                       const SSCoefTables* t, cudaStream_t stream) {
   constexpr int S = SS_COEF_EDGE, per = (S / 8) * (S / 8) + 2 * (S / 16) * (S / 16);
   constexpr long long total = (long long)per * SS_BATCH;
-  ss_coef_idct<<<(unsigned)((total + 127) / 128), 128, 0, stream>>>(inputs, info, t->yuv);
+  ss_coef_idct<<<(unsigned)((total + SS_IDCT_T - 1) / SS_IDCT_T), SS_IDCT_T, 0, stream>>>(inputs, info, t->yuv);
   dim3 block(SS_PREP_BLOCK), gh((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, S, SS_BATCH),
       gv((SS_SIZE + SS_PREP_BLOCK - 1) / SS_PREP_BLOCK, SS_SIZE, SS_BATCH);
 #if SS_HPASS2

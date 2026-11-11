@@ -442,6 +442,72 @@ __device__ __forceinline__ short* block_ptr(short* base, const SSHuffImage& im, 
   return p + (nY + nC + (size_t)mr * mcols + mc) * 64;
 }
 
+#ifndef SS_HUFF_FULLBLK
+#define SS_HUFF_FULLBLK 0
+#endif
+#if SS_HUFF_LEAN
+// SS_HUFF_FULLBLK: no clearing pass over the coefficient buffer and no scattered 2-byte stores. A block belongs to the
+// segment whose decode reaches its DC symbol; that thread collects all 64 coefficients (zeros included) in a local
+// buffer, decodes past its segment end until the block is complete, and stores the block as eight 16-byte writes.
+// A thread that starts inside a block (a block of the previous segment) skips to the first DC symbol. Both threads
+// follow the same decode path from the shared boundary state, so every coefficient is the one k_write would store.
+// Blocks that no segment reaches (truncated data) are zeroed, as the cleared buffer left them.
+__global__ void k_write_full(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total,
+                             const int4* rec, const int* starts, short* out, size_t stride) {
+  __shared__ unsigned char zzs[64];
+  if (threadIdx.x < 64) zzs[threadIdx.x] = (unsigned char)kZigzag[threadIdx.x];
+  __syncthreads();
+  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= total) return;
+  const int i = image_of(imgs, n, g);
+  const SSHuffImage& im = imgs[i];
+  const bool lastseg = g - im.seg0 == im.nseg - 1;
+  const unsigned char* d = DATA(raw, rstride, i);
+  St st = unpack(rec[g]);
+  const long long end = lastseg ? im.nbits : unpack(rec[g + 1]).p;
+  const int total_blocks = (im.width / 16) * (im.height / 16) * 6;
+  short* base = out + (size_t)i * stride;
+  int cur = starts[g] - 1;
+  __align__(16) short buf[64];
+  const uint4 z4 = make_uint4(0, 0, 0, 0);
+  bool open = false;
+  while (st.p < end || (open && st.z != 0 && st.p < im.nbits)) {
+    unsigned look; const unsigned e = lean_entry(im, d, st, look);
+    const int tot = (int)(e & 31), adv = (int)((e >> 5) & 127), s = (int)(e >> 12);
+    if (st.z == 0) {
+      if (open && cur >= 0 && cur < total_blocks) {
+        uint4* dst = reinterpret_cast<uint4*>(block_ptr(base, im, cur));
+#pragma unroll
+        for (int q = 0; q < 8; ++q) dst[q] = reinterpret_cast<const uint4*>(buf)[q];
+      }
+      ++cur; open = true;
+#pragma unroll
+      for (int q = 0; q < 8; ++q) reinterpret_cast<uint4*>(buf)[q] = z4;
+    }
+    if (open) {
+      const int zz = st.z + adv - 1;
+      if (s && zz < 64) {
+        const int len = tot - s;
+        const unsigned v = (len + s <= 32) ? ((look << len) >> (32 - s)) : (peek32(d, 0, st.p + len) >> (32 - s));
+        buf[zzs[zz]] = (short)extend(v, s);
+      }
+    }
+    lean_advance(st, e);
+  }
+  if (open && cur >= 0 && cur < total_blocks) {
+    uint4* dst = reinterpret_cast<uint4*>(block_ptr(base, im, cur));
+#pragma unroll
+    for (int q = 0; q < 8; ++q) dst[q] = reinterpret_cast<const uint4*>(buf)[q];
+  }
+  if (lastseg)
+    for (int b = max(cur + 1, 0); b < total_blocks; ++b) {
+      uint4* dst = reinterpret_cast<uint4*>(block_ptr(base, im, b));
+#pragma unroll
+      for (int q = 0; q < 8; ++q) dst[q] = z4;
+    }
+}
+#endif
+
 // Decode again and write coefficients (DC as differences) into zero-initialised payloads.
 __global__ void k_write(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total,
                         const int4* rec, const int* starts, short* out, size_t stride, int nostore = 0,
@@ -620,7 +686,8 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
 #else
   const int diag = 0;
 #endif
-  if (!(diag & 1)) cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
+  const bool fullblk = SS_HUFF_FULLBLK && SS_HUFF_LEAN && SS_HUFF_DCFOLD == 0;
+  if (!(diag & 1) && !(fullblk && total > 0)) cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
   k_copy_first<<<(n + 127) / 128, 128, 0, st>>>(imgs, n, w->rec_a, w->rec_b);
   int4* cur = w->rec_a;
   if (total > 0) {
@@ -645,6 +712,10 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
     k_dcfix<<<G, T, 0, st>>>(imgs, n, total, w->starts, w->counts, w->dcstart, out, ostride);
 #else
     k_scan<<<n, SS_SCAN_T, 0, st>>>(imgs, w->counts, w->starts);
+#if SS_HUFF_FULLBLK && SS_HUFF_LEAN
+    if (fullblk) k_write_full<<<(total + SS_WRITE_T - 1) / SS_WRITE_T, SS_WRITE_T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride);
+    else
+#endif
     if (!(diag & 2)) k_write<<<(total + SS_WRITE_T - 1) / SS_WRITE_T, SS_WRITE_T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->starts, out, ostride, (diag & 32) ? 1 : 0);
     if (!(diag & 16)) k_dc<<<dim3(n, 3), SS_SCAN_T, 0, st>>>(imgs, out, ostride);
 #endif
