@@ -142,19 +142,8 @@ __device__ __forceinline__ St unpack(int4 r) {
 #ifndef SS_HUFF_STALE
 #define SS_HUFF_STALE 0
 #endif
-#ifndef SS_HUFF_ES
-#define SS_HUFF_ES 0
-#endif
-#ifndef SS_HUFF_ES_K
-#define SS_HUFF_ES_K 64
-#endif
-// Early stop (SS_HUFF_ES, lean step only): pass 1 records the state at every block start of each segment's decode
-// path. A later re-decode of the segment that reaches one of those states (same bit position, block-in-MCU, z = 0)
-// continues exactly as that path did, so it stops there and takes the path's end state and block count. The fixed
-// point and the counts are those of a full decode (simulated against a sequential decode on reference images).
 __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total,
-                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts,
-                       unsigned* es_ck, unsigned char* es_n, int4* es_end, int* es_cnt, int es_stride) {
+                       int4* rec, unsigned char* dirty, int* flag, int first_pass, int* counts) {
   int g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= total) return;
   if (!first_pass) {
@@ -181,50 +170,7 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
 #if SS_HUFF_STALE
     const int4 start4 = pack(st);
 #endif
-#if SS_HUFF_LEAN && SS_HUFF_ES
-    const long long sbase = (long long)j * SS_HUFF_SEG_BITS;
-    if (first_pass) {
-      unsigned* L = es_ck + (size_t)g * SS_HUFF_ES_K;   // contiguous per segment: read back 4 at a time
-      int nc = 0;
-      while (st.p < end) {
-        unsigned look; const unsigned e = lean_entry(im, d, st, look);
-        if (st.z == 0) {
-          if (nc < SS_HUFF_ES_K) L[nc] = (unsigned)(st.p - sbase) | ((unsigned)st.blk << 12) | ((unsigned)nb << 15);
-          ++nc; ++nb;
-        }
-        lean_advance(st, e);
-      }
-      es_n[g] = (unsigned char)min(nc, SS_HUFF_ES_K); es_end[g] = pack(st); es_cnt[g] = nb;
-    } else {
-      // checkpoints in registers four at a time, the next four already loading (no load on the decode's critical path)
-      const uint4* L4 = reinterpret_cast<const uint4*>(es_ck + (size_t)g * SS_HUFF_ES_K);
-      const int nc = es_n[g];
-      const uint4 z4 = make_uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
-      uint4 c4 = nc > 0 ? L4[0] : z4, n4 = nc > 4 ? L4[1] : z4;
-      int k = 0;
-      while (st.p < end) {
-        unsigned look; const unsigned e = lean_entry(im, d, st, look);
-        if (st.z == 0 && k < nc) {
-          const unsigned off = (unsigned)(st.p - sbase);
-          unsigned ckv;
-          for (;;) {
-            const int r = k & 3;
-            ckv = r == 0 ? c4.x : r == 1 ? c4.y : r == 2 ? c4.z : c4.w;
-            if ((ckv & 4095u) >= off || k >= nc) break;
-            ++k;
-            if ((k & 3) == 0) { c4 = n4; n4 = k + 4 < nc ? L4[(k >> 2) + 1] : z4; }
-          }
-          if (k < nc && (ckv & 4095u) == off && (int)((ckv >> 12) & 7u) == st.blk) {
-            nb += es_cnt[g] - (int)(ckv >> 15);
-            st = unpack(es_end[g]);
-            break;
-          }
-        }
-        nb += st.z == 0;
-        lean_advance(st, e);
-      }
-    }
-#elif SS_HUFF_LEAN
+#if SS_HUFF_LEAN
     while (st.p < end) { unsigned look; const unsigned e = lean_entry(im, d, st, look); nb += st.z == 0; lean_advance(st, e); }
 #else
     int zz, s; unsigned v; bool started;
@@ -252,6 +198,152 @@ __global__ void k_sync(const SSHuffImage* imgs, const unsigned char* raw, size_t
     ++g; ++j;            // continue with the next segment from its new start state
   }
 }
+
+#if SS_HUFF_ES && SS_HUFF_LEAN
+// Multi-phase early stop (ss_huff_launch_mp). A guessed segment start (bit j * SEG, z = 0) reaches the bit
+// boundaries of the true symbols within a few dozen bits, but the block-in-MCU phase it guessed is usually
+// wrong for a thousand bits or more. Pass 1 therefore decodes every segment from nph phases and records the state
+// at each block start of each of those paths. In later passes a decode that reaches one of these states continues
+// exactly as that path did, so it stops there and takes the path's end state and block count. With all six phases
+// a decode from the true start meets a recorded path within about 150 bits (simulated on reference images);
+// the fixed point and the counts are those of a full decode.
+#ifdef SS_HUFF_ES_DBG
+__device__ unsigned long long g_dbg[4];   // segment decodes, early stops, bits decoded, hops
+__global__ void k_dbg(int tag) { printf("ES dbg pass %d: decodes %llu stops %llu bits %llu hops %llu\n", tag, g_dbg[0], g_dbg[1], g_dbg[2], g_dbg[3]); g_dbg[0] = g_dbg[1] = g_dbg[2] = g_dbg[3] = 0; }
+#endif
+#define SS_ES_K1 32   // checkpoints kept per phase path (the first ones: a decode usually stops early)
+#define SS_ES_K 64    // merged per segment
+__constant__ int kEsPhase[6] = {0, 2, 4, 5, 1, 3};
+
+// pass 1: thread (g, ph); per-phase entries: (offset << 3 | blk) | blocks before << 16
+__global__ void k_sync1_mp(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total, int nph,
+                           int4* rec, unsigned char* dirty, int* flag, int* counts,
+                           unsigned* l1, unsigned char* n1, int4* es_end, int* es_cnt) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= total * nph) return;
+  const int g = t / nph, ph = t - g * nph;
+  const int i = image_of(imgs, n, g);
+  const SSHuffImage& im = imgs[i];
+  const int j = g - im.seg0;
+  if (j == 0 && ph > 0) { n1[t] = 0; return; }   // the first segment's start is known
+  const unsigned char* d = DATA(raw, stride, i);
+  const long long sbase = (long long)j * SS_HUFF_SEG_BITS;
+  const bool last = j == im.nseg - 1;
+  const long long end = last ? im.nbits : sbase + SS_HUFF_SEG_BITS;
+  St st; st.p = sbase; st.blk = j == 0 ? 0 : kEsPhase[ph]; st.z = 0;
+  unsigned* L = l1 + (size_t)t * SS_ES_K1;
+  int nb = 0, nc = 0;
+  while (st.p < end) {
+    unsigned look; const unsigned e = lean_entry(im, d, st, look);
+    if (st.z == 0) {
+      const long long off = st.p - sbase;
+      if (nc < SS_ES_K1 && off < 1024) L[nc++] = ((unsigned)off << 3 | (unsigned)st.blk) | ((unsigned)nb << 16);
+      ++nb;
+    }
+    lean_advance(st, e);
+  }
+  n1[t] = (unsigned char)nc; es_end[t] = pack(st); es_cnt[t] = nb;
+  if (ph == 0) {   // phase 0 is the ordinary pass 1
+    counts[g] = nb;
+    if (!last) { volatile_store(rec + g + 1, pack(st)); dirty[g + 1] = 1; *flag = 1; }
+  }
+}
+
+// merge the phase paths' checkpoints of each segment into one list sorted by (offset, blk); equal states keep one
+// entry (their continuations are identical). Merged entries: key | phase << 13 | blocks before << 16.
+__global__ void k_merge(int total, int nph, const unsigned* l1, const unsigned char* n1, unsigned* ck, unsigned char* nck) {
+  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= total) return;
+  int pos[6] = {0, 0, 0, 0, 0, 0}, cnt = 0;
+  unsigned lastkey = 0xffffffffu;
+  unsigned* out = ck + (size_t)g * SS_ES_K;
+  while (cnt < SS_ES_K) {
+    int best = -1; unsigned bk = 0xffffffffu, be = 0;
+    for (int ph = 0; ph < nph; ++ph) {
+      if (pos[ph] < n1[g * nph + ph]) {
+        const unsigned e = l1[(size_t)(g * nph + ph) * SS_ES_K1 + pos[ph]];
+        if ((e & 8191u) < bk) { bk = e & 8191u; best = ph; be = e; }
+      }
+    }
+    if (best < 0) break;
+    ++pos[best];
+    if (bk == lastkey) continue;
+    lastkey = bk;
+    out[cnt++] = bk | ((unsigned)best << 13) | (be & 0xffff0000u);
+  }
+  nck[g] = (unsigned char)cnt;
+}
+
+// passes >= 2 with the merged checkpoints (as k_sync, plus the early stop; stale results are never stored)
+__global__ void k_sync_es(const SSHuffImage* imgs, const unsigned char* raw, size_t stride, int n, int total, int nph,
+                          int4* rec, unsigned char* dirty, int* flag, int* counts,
+                          const unsigned* ck, const unsigned char* nck, const int4* es_end, const int* es_cnt) {
+  int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g >= total) return;
+  if (!dirty[g]) return;
+  dirty[g] = 0;
+  const int i = image_of(imgs, n, g);
+  const SSHuffImage& im = imgs[i];
+  int j = g - im.seg0;
+  const unsigned char* d = DATA(raw, stride, i);
+  St st = unpack(volatile_load(rec + g));
+  const uint4 z4 = make_uint4(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
+  for (int hop = 0;; ++hop) {
+    const bool last = j == im.nseg - 1;
+    const long long sbase = (long long)j * SS_HUFF_SEG_BITS;
+    const long long end = last ? im.nbits : sbase + SS_HUFF_SEG_BITS;
+    const int4 start4 = pack(st);
+    int nb = 0;
+    // checkpoints in registers four at a time, the next four already loading
+    const uint4* L4 = reinterpret_cast<const uint4*>(ck + (size_t)g * SS_ES_K);
+    const int nc = nck[g];
+    uint4 c4 = nc > 0 ? L4[0] : z4, n4 = nc > 4 ? L4[1] : z4;
+    int k = 0;
+    while (st.p < end) {
+      unsigned look; const unsigned e = lean_entry(im, d, st, look);
+      if (st.z == 0) {
+        if (k < nc) {
+          const unsigned key = (unsigned)(st.p - sbase) << 3 | (unsigned)st.blk;
+          unsigned ckv;
+          for (;;) {
+            const int r = k & 3;
+            ckv = r == 0 ? c4.x : r == 1 ? c4.y : r == 2 ? c4.z : c4.w;
+            if ((ckv & 8191u) >= key || k >= nc) break;
+            ++k;
+            if ((k & 3) == 0) { c4 = n4; n4 = k + 4 < nc ? L4[(k >> 2) + 1] : z4; }
+          }
+          if (k < nc && (ckv & 8191u) == key) {
+#ifdef SS_HUFF_ES_DBG
+            atomicAdd(&g_dbg[1], 1ull);
+#endif
+            const int idx = g * nph + (int)((ckv >> 13) & 7u);
+            nb += es_cnt[idx] - (int)(ckv >> 16);
+            st = unpack(es_end[idx]);
+            break;
+          }
+        }
+        ++nb;
+      }
+      lean_advance(st, e);
+    }
+#ifdef SS_HUFF_ES_DBG
+    atomicAdd(&g_dbg[0], 1ull); atomicAdd(&g_dbg[2], (unsigned long long)(st.p - start4.x)); if (hop) atomicAdd(&g_dbg[3], 1ull);
+#endif
+    const int4 now = volatile_load(rec + g);
+    if (now.x != start4.x || now.y != start4.y || now.z != start4.z || now.w != start4.w) return;
+    counts[g] = nb;
+    if (last) return;
+    const int4 r = pack(st);
+    const int4 old = volatile_load(rec + g + 1);
+    if (r.x == old.x && r.y == old.y && r.z == old.z && r.w == old.w) return;
+    volatile_store(rec + g + 1, r);
+    dirty[g + 1] = 1;
+    *flag = 1;
+    if (hop >= SS_HUFF_HOPS) return;
+    ++g; ++j;
+  }
+}
+#endif
 
 __global__ void k_copy_first(const SSHuffImage* imgs, int n, int4* a, int4* b) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -385,11 +477,13 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments) {
   ck(cudaMalloc((void**)&w->starts, max_segments * sizeof(int)));
   ck(cudaMalloc((void**)&w->flag, sizeof(int)));
   ck(cudaHostAlloc((void**)&w->flag_host, sizeof(int), 0));
-#if SS_HUFF_ES
-  ck(cudaMalloc((void**)&w->es_ck, (size_t)max_segments * SS_HUFF_ES_K * sizeof(unsigned)));
+#if SS_HUFF_ES && SS_HUFF_LEAN
+  ck(cudaMalloc((void**)&w->es_l1, (size_t)max_segments * 6 * SS_ES_K1 * sizeof(unsigned)));
+  ck(cudaMalloc((void**)&w->es_n1, (size_t)max_segments * 6));
+  ck(cudaMalloc((void**)&w->es_ck, (size_t)max_segments * SS_ES_K * sizeof(unsigned)));
   ck(cudaMalloc((void**)&w->es_n, max_segments));
-  ck(cudaMalloc((void**)&w->es_end, max_segments * sizeof(int4)));
-  ck(cudaMalloc((void**)&w->es_cnt, max_segments * sizeof(int)));
+  ck(cudaMalloc((void**)&w->es_end, (size_t)max_segments * 6 * sizeof(int4)));
+  ck(cudaMalloc((void**)&w->es_cnt, (size_t)max_segments * 6 * sizeof(int)));
 #endif
 }
 
@@ -402,8 +496,7 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
   if (total > 0) {
     for (int k = 0; k < passes; ++k) {
       if (k == passes - 1) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
-      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts,
-                              w->es_ck, w->es_n, w->es_end, w->es_cnt, w->max_segments);
+      k_sync<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, cur, w->dirty_a, w->flag, k == 0, w->counts);
     }
   } else {
     cudaMemsetAsync(w->flag, 0, sizeof(int), st);
@@ -415,6 +508,35 @@ void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t rs
     k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
   }
   k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
+}
+
+void ss_huff_launch_mp(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total, short* out,
+                       size_t ostride, SSHuffWork* w, int passes, int nph, cudaStream_t st) {
+#if SS_HUFF_ES && SS_HUFF_LEAN
+  if (nph < 1 || nph > 6 || total <= 0 || passes < 2 || !w->es_l1) { ss_huff_launch(imgs, raw, rstride, n, total, out, ostride, w, passes, st); return; }
+  const int T = 128, G = (total + T - 1) / T;
+  cudaMemsetAsync(out, 0, (size_t)n * ostride * sizeof(short), st);
+  k_copy_first<<<(n + 127) / 128, 128, 0, st>>>(imgs, n, w->rec_a, w->rec_b);
+  k_sync1_mp<<<(total * nph + T - 1) / T, T, 0, st>>>(imgs, raw, rstride, n, total, nph, w->rec_a, w->dirty_a, w->flag, w->counts,
+                                                     w->es_l1, w->es_n1, w->es_end, w->es_cnt);
+  k_merge<<<G, T, 0, st>>>(total, nph, w->es_l1, w->es_n1, w->es_ck, w->es_n);
+  for (int k = 1; k < passes; ++k) {
+    if (k == passes - 1) cudaMemsetAsync(w->flag, 0, sizeof(int), st);
+    k_sync_es<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, nph, w->rec_a, w->dirty_a, w->flag, w->counts,
+                               w->es_ck, w->es_n, w->es_end, w->es_cnt);
+#ifdef SS_HUFF_ES_DBG
+    k_dbg<<<1, 1, 0, st>>>(k + 1);
+#endif
+  }
+  cudaMemcpyAsync(w->flag_host, w->flag, sizeof(int), cudaMemcpyDeviceToHost, st);
+  k_scan<<<n, 1024, 0, st>>>(imgs, w->counts, w->starts);
+  k_write<<<G, T, 0, st>>>(imgs, raw, rstride, n, total, w->rec_a, w->starts, out, ostride);
+  k_dc<<<dim3(n, 3), 1024, 0, st>>>(imgs, out, ostride);
+  k_header<<<n, 256, 0, st>>>(imgs, n, out, ostride);
+#else
+  (void)nph;
+  ss_huff_launch(imgs, raw, rstride, n, total, out, ostride, w, passes, st);
+#endif
 }
 
 void ss_huff_launch_presync(const SSHuffImage* imgs, const unsigned char* raw, size_t rstride, int n, int total, short* out,

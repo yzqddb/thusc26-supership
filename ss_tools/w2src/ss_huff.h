@@ -43,9 +43,9 @@ struct SSHuffWork {
   unsigned char* dirty_a; unsigned char* dirty_b;
   int* counts; int* starts;
   int* flag; int* flag_host;
-  // early stop (SS_HUFF_ES): pass-1 decode path of each segment, as up to SS_HUFF_ES_K checkpoints
-  // (bit offset | block-in-MCU << 12 | blocks before << 15, [g * SS_HUFF_ES_K + k]), their count,
-  // and the pass-1 end state and block count
+  // multi-phase early stop (SS_HUFF_ES builds, ss_huff_launch_mp): per-phase checkpoints and their counts,
+  // merged checkpoints per segment, and each phase path's end state and block count
+  unsigned* es_l1 = nullptr; unsigned char* es_n1 = nullptr;
   unsigned* es_ck = nullptr; unsigned char* es_n = nullptr; int4* es_end = nullptr; int* es_cnt = nullptr;
 };
 void ss_huff_alloc(SSHuffWork* w, int max_segments);
@@ -69,3 +69,8 @@ void ss_huff_launch_presync(const SSHuffImage* imgs, const unsigned char* raw, s
 // point) is nonzero if the last pass still changed something, i.e. more passes are needed.
 void ss_huff_launch(const SSHuffImage* imgs, const unsigned char* raw, size_t raw_stride, int n, int total_segments, short* out,
                     size_t out_stride, SSHuffWork* w, int passes, cudaStream_t stream);
+// Same result; pass 1 decodes each segment from nph block-in-MCU phases and later passes stop as soon as they meet
+// one of those paths (shorter synchronisation latency for a chunk that the pipeline waits on). Needs an
+// SS_HUFF_ES build; otherwise (or nph < 1) it is ss_huff_launch.
+void ss_huff_launch_mp(const SSHuffImage* imgs, const unsigned char* raw, size_t raw_stride, int n, int total_segments, short* out,
+                       size_t out_stride, SSHuffWork* w, int passes, int nph, cudaStream_t stream);

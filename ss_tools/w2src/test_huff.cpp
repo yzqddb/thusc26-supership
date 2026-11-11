@@ -51,7 +51,8 @@ int main(int argc, char** argv) {
       }
       for (int i = 0; i < m; ++i) cudaMemcpyAsync(raw + size_t(b0 + i) * slot, host + size_t(b0 + i) * slot, ss_huff_entropy_bytes(&hinfo[b0 + i]), cudaMemcpyHostToDevice, st);
       cudaMemcpyAsync(dinfo + b0, hinfo + b0, m * sizeof(SSHuffImage), cudaMemcpyHostToDevice, st);
-      ss_huff_launch(dinfo + b0, raw + size_t(b0) * slot, slot, m, total, out + size_t(b0) * stride, stride, &w, passes, st);
+      static const int nph = std::getenv("NPH") ? std::atoi(std::getenv("NPH")) : 0;
+      ss_huff_launch_mp(dinfo + b0, raw + size_t(b0) * slot, slot, m, total, out + size_t(b0) * stride, stride, &w, passes, nph, st);
       cudaError_t e = cudaStreamSynchronize(st);
       if (e != cudaSuccess) { std::printf("CUDA error %s at batch %d\n", cudaGetErrorString(e), b0); return 2; }
       bad_flag |= *w.flag_host;
