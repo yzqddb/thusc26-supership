@@ -1,13 +1,16 @@
 # SuperShip 优化报告（RT-DETRv4-S，单卡 RTX 4090）
 
-所有数字均在组委会提供的并行云服务器上实测（10 vCPU AMD EPYC 7402，31 GB 内存，RTX 4090，驱动 595.58.03，Ubuntu 24.04）。
+所有数字均在组委会提供的并行云服务器上实测，先后用过两台：
+
+- 第一台：10 vCPU AMD EPYC 7402，31 GB 内存，RTX 4090，驱动 595.58.03，Ubuntu 24.04。第 3 节表中标注“新集群”之前的数字来自这台。
+- 第二台（文中称“新集群”）：10 vCPU，31 GB 内存，同型 RTX 4090，驱动 525.105，Ubuntu 22.04。第 1 节的结果和第 3 节表中标注“新集群”的数字来自这台；同一版本在这台上 close 约慢 1 ms（0.0505 对 0.0494 s）。
 
 ## 1. 结果
 
 | 指标 | 官方基线 | 本方案 |
 | --- | --- | --- |
-| 输出文件最后一次关闭时刻（`RUNS=3 bash benchmark_reference_close.sh`，200 张，5 次中位数） | — | **0.0494 s**（两组 5 次中位数 0.04943 / 0.04963） |
-| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.18 s |
+| 输出文件最后一次关闭时刻（`RUNS=5 bash benchmark_reference_close.sh`，200 张，5 次中位数） | — | **0.0460 s**（第二台服务器，两组 5 次中位数 0.04605 / 0.04597；记录见 `supership_close.out`） |
+| `RUNS=3 bash benchmark_reference.sh`（官方脚本，计到进程退出） | 约 4.2 s | 约 0.18 s（第一台服务器上 11 月 8 日的版本实测 0.1767 s；之后的版本没有再用官方脚本保存记录） |
 | 参考集 AP50 | 0.7935 | 0.8017（基线的 101.0%） |
 | 验证集 AP50 | 0.9170 | 0.8997（基线的 98.1%，门槛 0.89866；正式 worker 实测，`ss_tools/worker_val.sh`） |
 
@@ -43,7 +46,10 @@ init 阶段（不计时、不访问评测数据）：加载 TensorRT 引擎并�
    A（batch 8，INT8 backbone + encoder）：图像 → 三个 encoder 特征图 + top-k 选出的 query 向量与 anchor；
    B（FP16）：decoder 两层、检测头与后处理。decoder 是一长串很小的 kernel，耗时几乎不随 batch 变化
    （现在 batch 8 一次 0.27 ms，batch 64 一次 0.69 ms），所以 A 每 8 张跑一次，B 每 8 批（64 张）跑一次；
-   最后不足一组且只有一批时用 batch 8 的 B。A 的输出直接写进 B 的输入缓冲的对应位置（每个位置一个捕获好的
+   最后不足一组且只有一批时用 batch 8 的 B。A 选出 150 个 query，B 只读其中分数最高的 140 个
+   （top-k 按分数排序，等同于 140 个 query 的模型）。三个引擎用 TensorRT 10.13.3 构建；A 的图在构建前
+   做等价的加宽改写，并让 Concat / Split / Resize / MaxPool 连接的张量共用一个 INT8 范围（见第 3 节最后一行）。
+   A 的输出直接写进 B 的输入缓冲的对应位置（每个位置一个捕获好的
    CUDA graph），两个较大的特征图以 INT8（TensorRT 的 32 通道分块布局）原样跨过引擎边界，由采样插件
    版本 3（`ss_tools/w2src/ss_deform_plugin3.cu`）直接读取，最小的特征图保持 FP16（与量化训练的 INT8 位置一致）。
    每张图的计算内容不变；同一张图经 batch 8 与 batch 32 的 B 得到的分数相差不超过 5e-4（`ss_tools/subset_test.py`）。
@@ -206,7 +212,7 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 
 赛题规定的部分不再赘述。自选版本：
 
-- Python 环境：`~/venv`（Python 3.12，pip 源 https://pypi.tuna.tsinghua.edu.cn/simple）
+- Python 环境：`~/venv`（Python 3.12，pip 源 https://pypi.tuna.tsinghua.edu.cn/simple）；第二台服务器上是 `/data/venv310`（Python 3.10，torch 2.5.1）
   - `torch==2.5.1`、`torchvision==0.20.1`、`tensorrt-cu12==10.7.0`、`onnxruntime-gpu==1.22.0`、`onnx==1.23.2`、
     `onnxsim`、`PyTurboJPEG`、`faster-coco-eval>=1.6.5`、`numpy<2.2`、`transformers`、`tensorboard`、`calflops`
   - 仅离线量化实验用：`nvidia-modelopt==0.48.0`（`--no-deps` 安装）
@@ -225,6 +231,9 @@ Huffman 与之重叠时互相挤占；最后一批取回到文件关闭约 0.5 m
 `model_lean.engine` 由 `bash ss_tools/build_engine.sh OUT`
 构建（576 输入、150 query、前 2 个 decoder 层、deformable 融合 + 特征图视图改写、optimization level 5；
 导出与插件工具在 `~/cands/fp16_576`）。
+
+构建脚本按 `$HOME/supership`（本仓库）和 `$HOME/cands`（不在仓库里的 worker 基础源码树与导出工具）找文件。
+最终提交包按同样的相对位置放了这两个目录，目录结构和从包内重新构建的步骤见包内的 `README.md`。
 
 ## 6. INT8 量化感知训练（采用）
 
