@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <sys/mman.h>
 
 namespace {
 
@@ -657,7 +658,14 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments) {
   ck(cudaMalloc((void**)&w->counts, max_segments * sizeof(int)));
   ck(cudaMalloc((void**)&w->starts, max_segments * sizeof(int)));
   ck(cudaMalloc((void**)&w->flag, sizeof(int)));
-  ck(cudaHostAlloc((void**)&w->flag_host, sizeof(int), 0));
+  {  // one registered page instead of cudaHostAlloc: that call makes CUDA create a 2 MB pinned pool, which costs
+     // time when the address space is torn down at exit (see patch_pinexit.py)
+    void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) throw std::runtime_error("flag page");
+    std::memset(page, 0, 4096);
+    ck(cudaHostRegister(page, 4096, cudaHostRegisterDefault));
+    w->flag_host = static_cast<int*>(page);
+  }
   ck(cudaMalloc((void**)&w->dcsum, max_segments * sizeof(int4)));
   ck(cudaMalloc((void**)&w->dcstart, max_segments * sizeof(int4)));
 #if SS_HUFF_ES && SS_HUFF_LEAN

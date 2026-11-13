@@ -55,9 +55,10 @@ if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1"
   # driver's release of the context at process exit about 2 ms shorter (2 queues are slower on
   # 4300 images, 1 is slower everywhere).
   export CUDA_DEVICE_MAX_CONNECTIONS="${SS_USER_CONNECTIONS:-3}"
-  # malloc heap in transparent huge pages (glibc >= 2.35, ignored by older ones): the process has far
-  # fewer pages to unmap when it exits (about 6 ms less); nothing changes before the output close.
-  export GLIBC_TUNABLES="${GLIBC_TUNABLES:+$GLIBC_TUNABLES:}glibc.malloc.hugetlb=1"
+  # malloc: heap in transparent huge pages (glibc >= 2.35, ignored by older ones), large blocks from the
+  # heap instead of separate mappings, freed memory kept. The process then has far fewer pages to unmap
+  # when it exits (about 6 ms less) and takes about 1600 fewer page faults while it processes the request.
+  export GLIBC_TUNABLES="${GLIBC_TUNABLES:+$GLIBC_TUNABLES:}glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=33554432:glibc.malloc.trim_threshold=1073741824:glibc.malloc.top_pad=67108864"
   export LD_LIBRARY_PATH="$ROOT/cpp/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   cd "$ROOT/cpp"
   exec "$ROOT/cpp/runtime/supership_worker" --worker
