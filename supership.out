@@ -1,0 +1,4 @@
+run 1/3: 0.048293 s, 19634 detections, output/reference_submission.run1.json
+run 2/3: 0.048600 s, 19634 detections, output/reference_submission.run2.json
+run 3/3: 0.048513 s, 19634 detections, output/reference_submission.run3.json
+{"runs_seconds":[0.048293025,0.04859989,0.048513471],"median_seconds":0.048513471}
