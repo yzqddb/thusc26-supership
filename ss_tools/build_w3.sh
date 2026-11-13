@@ -45,7 +45,7 @@ cp $HOME/supership/runtime/lib/libjpeg.so.8.3.2 runtime/lib/libjpeg.so.8
 rm -f runtime/lib/libstdc++.so.6
 [ -n "${SPLIT_G:-}" ] && EXTRA_DEF="${EXTRA_DEF:-} -DSS_SPLIT_G=$SPLIT_G"
 DEF="-DSS_MODEL_SIZE=${MODEL_SIZE:-640} -DSS_MODEL_BATCH=${MODEL_BATCH:-8} -DSS_HUFF_CHUNK=${HUFF_CHUNK:-40} ${EXTRA_DEF:-}"
-B=/tmp/w3_build; mkdir -p $B
+B=${TMPDIR:-/tmp}/w3_build; mkdir -p $B
 $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_resize_variable.cu -o $B/resize.o
 $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_coef.cu -o $B/coef_cu.o
 $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_huff.cu -o $B/huff.o
