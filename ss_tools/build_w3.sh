@@ -38,6 +38,7 @@ python3 $T/patch_presync.py
 python3 $T/patch_firstsmall.py
 python3 $T/patch_prepnice.py
 python3 $T/patch_prioenv.py
+python3 $T/patch_pinexit.py
 sed -i "s/kSlots = 24;/kSlots = ${KSLOTS:-24};/" supership_cuda_variable.cpp
 cd ..
 cp $CUDA_HOME/lib64/libcudart.so.12 runtime/lib/libcudart.so.12

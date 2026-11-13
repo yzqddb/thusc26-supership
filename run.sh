@@ -50,9 +50,14 @@ if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1"
   export SS_GPU_HUFF="${SS_GPU_HUFF:-1}" SS_GPU_WARM="${SS_GPU_WARM:-1}" SS_FAST_EXIT="${SS_FAST_EXIT:-1}"
   export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD="${SS_SCORE_THRESHOLD:-0.02}" SS_DECODE_ADAPTIVE=0
   # C++ worker: Huffman decode, preprocessing and inference run on separate streams; with a single
-  # hardware queue they would execute in submission order instead of overlapping (4 queues: same
-  # speed as 8 up to the output close, less driver teardown at exit).
-  export CUDA_DEVICE_MAX_CONNECTIONS="${SS_USER_CONNECTIONS:-4}"
+  # hardware queue they would execute in submission order instead of overlapping. 3 queues: the same
+  # speed as 4 or 8 up to the output close (200 and 4300 images), and each queue fewer makes the
+  # driver's release of the context at process exit about 2 ms shorter (2 queues are slower on
+  # 4300 images, 1 is slower everywhere).
+  export CUDA_DEVICE_MAX_CONNECTIONS="${SS_USER_CONNECTIONS:-3}"
+  # malloc heap in transparent huge pages (glibc >= 2.35, ignored by older ones): the process has far
+  # fewer pages to unmap when it exits (about 6 ms less); nothing changes before the output close.
+  export GLIBC_TUNABLES="${GLIBC_TUNABLES:+$GLIBC_TUNABLES:}glibc.malloc.hugetlb=1"
   export LD_LIBRARY_PATH="$ROOT/cpp/runtime/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   cd "$ROOT/cpp"
   exec "$ROOT/cpp/runtime/supership_worker" --worker
