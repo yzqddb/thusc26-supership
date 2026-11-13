@@ -16,6 +16,10 @@ releasing the context when its device files are closed (20-40 ms even for a prog
 3. The resident code pages of the TensorRT runtime are dropped at the end of the initialisation (SS_TRIM_LIBTEXT=0
    disables): inference replays captured CUDA graphs and never runs that code again, so the pages would only cost
    time when the address space is torn down.
+4. With the release deferred, the malloc heap is registered with CUDA as a whole at the end of the initialisation
+   (SS_PIN_HEAP=0 disables), so its pages are freed by the driver's release, not by the exit.
+5. The CUDA runtime's own shared pinned pools are backed by memfds held by the same io_uring instance (mmap is
+   interposed; SS_ZERO_MEMFD=0 disables), so their files are released after the exit as well.
 
 Nothing changes before the output file is closed; the output is byte-identical.
 (Calling cudaDeviceReset or freeing every object before _exit is slower, not faster: the driver does the same work.)
@@ -33,8 +37,46 @@ def sub(old, new, count=1):
 
 sub("#include <unistd.h>\n", r'''#include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <atomic>
 #include <sys/syscall.h>
 #include <dirent.h>
+// --- shared zero mappings backed by files the worker holds (patch_pinexit.py) ---
+// The CUDA runtime keeps its own page-locked pools as shared anonymous mappings (4 with the context, 2 MB each;
+// they appear as "/dev/zero (deleted)" in /proc/self/maps).
+// The kernel gives such a mapping a private shmem file, which is truncated when the mapping goes away, i.e. inside the
+// exit of the process (about 0.12 ms per pool). mmap is interposed here (exported from the executable, see
+// build_w3.sh) so that these mappings are backed by a memfd of the same size instead: the same kind of shared,
+// zero-filled memory, but with a descriptor that can be held by the io_uring instance below, so that the file is
+// released together with the driver's files after the process has exited. Every other mmap call is passed through.
+static int g_ss_zero_fd[64];
+static std::atomic<int> g_ss_zero_n{0};
+static void* ss_mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+  const bool anon_shared = (flags & MAP_SHARED) && (flags & MAP_ANONYMOUS);
+  if ((flags & MAP_SHARED) && (anon_shared || (fd >= 0 && off == 0)) && len >= (size_t(1) << 20)) {
+    static const bool on = !(std::getenv("SS_EXIT_DEFER") && std::string(std::getenv("SS_EXIT_DEFER")) == "0") &&
+                           !(std::getenv("SS_ZERO_MEMFD") && std::string(std::getenv("SS_ZERO_MEMFD")) == "0");
+    struct stat st;
+    if (on && (anon_shared || (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) && st.st_rdev == makedev(1, 5)))) {
+      const int m = int(syscall(SYS_memfd_create, "ss-zero", 1u /* MFD_CLOEXEC */));
+      if (m >= 0) {
+        if (ftruncate(m, off_t(len)) == 0) {
+          void* q = reinterpret_cast<void*>(syscall(SYS_mmap, addr, len, prot, flags & ~MAP_ANONYMOUS, m, 0L));
+          if (q != MAP_FAILED) {
+            const int k = g_ss_zero_n.fetch_add(1);
+            if (k < 64) g_ss_zero_fd[k] = m; else close(m);
+            return q;
+          }
+        }
+        close(m);
+      }
+    }
+  }
+  return reinterpret_cast<void*>(syscall(SYS_mmap, addr, len, prot, flags, fd, off));
+}
+extern "C" void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) noexcept { return ss_mmap(addr, len, prot, flags, fd, off); }
+extern "C" void* mmap64(void* addr, size_t len, int prot, int flags, int fd, off64_t off) noexcept { return ss_mmap(addr, len, prot, flags, fd, off_t(off)); }
 // --- page-locked host memory with a cheap release (patch_pinexit.py) ---
 struct SSHostBlock { void* p; size_t bytes; void* raw; size_t mapped; };  // raw == nullptr: from cudaHostAlloc
 static std::vector<SSHostBlock>& ss_host_blocks() { static std::vector<SSHostBlock> v; return v; }
@@ -95,7 +137,7 @@ static int ss_hold_driver_files() {
       const ssize_t k = readlink(path, target, sizeof target - 1);
       if (k <= 0) continue;
       target[k] = 0;
-      if (!std::strncmp(target, "/dev/nvidia", 11)) fds[n++] = std::atoi(e->d_name);
+      if (!std::strncmp(target, "/dev/nvidia", 11) || !std::strncmp(target, "/memfd:ss-zero", 14)) fds[n++] = std::atoi(e->d_name);
     }
     closedir(dir);
   }
@@ -121,7 +163,7 @@ static int ss_count_driver_files() {
       char path[300], target[128];
       std::snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
       const ssize_t k = readlink(path, target, sizeof target - 1);
-      if (k > 0) { target[k] = 0; if (!std::strncmp(target, "/dev/nvidia", 11)) ++n; }
+      if (k > 0) { target[k] = 0; if (!std::strncmp(target, "/dev/nvidia", 11) || !std::strncmp(target, "/memfd:ss-zero", 14)) ++n; }
     }
     closedir(dir);
   }
@@ -143,10 +185,30 @@ static void ss_trim_library_text() {
   }
   std::fclose(maps);
 }
+// With the driver's release deferred, memory that is registered with CUDA is unpinned and freed by that release,
+// not by the exit of this process. The malloc heap (brk area; about 180 MB of huge pages, mostly TensorRT and CUDA
+// graph data) is registered as a whole for that reason: unmapping it at exit then frees nothing. The area is never
+// unmapped or shrunk while the process runs (glibc.malloc.trim_threshold in run.sh), so the registration stays valid.
+static long ss_pin_heap() {
+  if (const char* h = std::getenv("SS_PIN_HEAP"); h && std::string(h) == "0") return 0;
+  FILE* maps = std::fopen("/proc/self/maps", "r");
+  if (!maps) return 0;
+  unsigned long lo = 0, hi = 0; char line[1024];
+  while (std::fgets(line, sizeof line, maps)) {
+    unsigned long a = 0, b = 0;
+    if (std::strstr(line, "[heap]") && std::sscanf(line, "%lx-%lx", &a, &b) == 2) { if (!lo) lo = a; hi = b; }
+  }
+  std::fclose(maps);
+  if (!lo || hi <= lo) return 0;
+  if (cudaHostRegister(reinterpret_cast<void*>(lo), hi - lo, cudaHostRegisterDefault) != cudaSuccess) { (void)cudaGetLastError(); return -1; }
+  return long((hi - lo) >> 20);
+}
+static long g_ss_heap_mb = 0;
 // End of the initialisation (before THU_RS_READY).
 static void ss_exit_prepare() {
   ss_trim_library_text();
   if (const char* d = std::getenv("SS_EXIT_DEFER"); !d || std::string(d) != "0") g_ss_held = ss_hold_driver_files();
+  if (g_ss_held > 0) g_ss_heap_mb = ss_pin_heap();
   ss_faults(g_ss_flt0);
 }
 static void ss_host_release_all() {
@@ -162,8 +224,8 @@ static void ss_host_release_all() {
     if (g_ss_held == 0) g_ss_held = ss_hold_driver_files();
     if (std::getenv("SS_EXIT_DEFER_LOG")) {
       long f1[2]; ss_faults(f1);
-      std::fprintf(stderr, "driver files held by io_uring: %d, open now: %d; page faults since ready: %ld minor, %ld major\n",
-                   g_ss_held, ss_count_driver_files(), f1[0] - g_ss_flt0[0], f1[1] - g_ss_flt0[1]);
+      std::fprintf(stderr, "driver files held by io_uring: %d, open now: %d; heap registered: %ld MB; page faults since ready: %ld minor, %ld major\n",
+                   g_ss_held, ss_count_driver_files(), g_ss_heap_mb, f1[0] - g_ss_flt0[0], f1[1] - g_ss_flt0[1]);
     }
     if (g_ss_held > 0) return;
   }

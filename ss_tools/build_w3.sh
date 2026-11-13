@@ -53,10 +53,12 @@ $CUDA_HOME/bin/nvcc -std=c++17 -O3 -arch=sm_89 $DEF -I runtime -c runtime/ss_huf
 g++ -std=c++17 -O3 $DEF -I runtime -I $CUDA_HOME/include -c runtime/ss_coef_host.cpp -o $B/coef_host.o
 gcc -O2 -I $HOME/supership/runtime/include -c runtime/ss_coef_extract.c -o $B/coef_extract.o
 g++ -std=c++17 -O3 -c runtime/ss_json_chars.cpp -o $B/json.o
+# the worker's mmap / mmap64 (patch_pinexit.py) must be visible to the CUDA runtime
+echo '{ mmap; mmap64; };' > $B/export.list
 g++ -std=c++17 -O3 -march=x86-64 -pthread $DEF -DSS_DECODE_TRIGGER=960 -DSS_MODEL_WORKERS=${MODEL_WORKERS:-10} \
   -I runtime -I runtime/tensorrt/include -I $CUDA_HOME/include runtime/supership_cuda_variable.cpp \
   $B/json.o $B/resize.o $B/coef_cu.o $B/coef_host.o $B/coef_extract.o $B/huff.o \
   -L runtime/lib -l:libnvinfer_lean.so.10 -l:libcudart.so.12 -l:libturbojpeg.so.0 -l:libjpeg.so.8 -ldl \
-  -static-libstdc++ -static-libgcc -Wl,-rpath,'$ORIGIN/lib' -o runtime/supership_worker
+  -static-libstdc++ -static-libgcc -Wl,-rpath,'$ORIGIN/lib' -Wl,--dynamic-list=$B/export.list -o runtime/supership_worker
 ln -sfn $HOME/supership/data data
 echo built $OUTDIR
