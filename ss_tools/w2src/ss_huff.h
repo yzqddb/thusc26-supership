@@ -57,8 +57,10 @@ void ss_huff_alloc(SSHuffWork* w, int max_segments);
 void ss_huff_cpu_sync(const SSHuffImage* info, const unsigned char* entropy, int* rec, int* starts);
 // The same for up to SS_HUFF_SYNC_WAYS images at once: the symbol chains of different images are independent,
 // so one core advances them in an interleaved loop (the per-symbol work is a chain of dependent loads).
-#define SS_HUFF_SYNC_WAYS 4
+#define SS_HUFF_SYNC_WAYS 8   // images per call (claimed together by a prepare thread); 4 are walked interleaved at a time
 void ss_huff_cpu_sync_multi(int count, const SSHuffImage* const* info, const unsigned char* const* entropy, int* const* rec, int* const* starts);
+// The previous walker (4 interleaved chains, the remainder one by one), kept for checks.
+void ss_huff_cpu_sync_multi_old(int count, const SSHuffImage* const* info, const unsigned char* const* entropy, int* const* rec, int* const* starts);
 // Like ss_huff_launch, but the segment states come from ss_huff_cpu_sync: rec / starts hold the records of
 // all images of the group consecutively (image i at segment seg0), in pinned host memory that stays
 // valid until the stream reaches this point. No synchronisation passes run; *w->flag_host becomes 0.

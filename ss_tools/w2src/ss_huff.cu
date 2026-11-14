@@ -877,7 +877,7 @@ inline void run_one(Chain& k) {
     }
   }
 }
-inline void run(Chain* c, int n) {
+inline void run_old(Chain* c, int n) {
   while (n == 4) {
     {
       long long p0 = c[0].p, p1 = c[1].p, p2 = c[2].p, p3 = c[3].p, e0 = c[0].end, e1 = c[1].end, e2 = c[2].end, e3 = c[3].end;
@@ -904,6 +904,61 @@ inline void run(Chain* c, int n) {
   }
   for (int i = 0; i < n; ++i) if (c[i].live) run_one(c[i]);
 }
+// 4 / 3 / 2 interleaved chains until one of them ends (its live flag cleared); the other chains' positions are
+// stored and may sit at a block or segment end, which the caller checks (as run_old does after its 4-way loop).
+#define SS_SF_LOAD(K) long long p##K = c[K].p, e##K = c[K].end; int z##K = c[K].zr; const unsigned short* t##K = c[K].tp;
+#define SS_SF_SAVE(K) c[K].p = p##K; c[K].zr = z##K;
+inline void run4(Chain* c) {
+  SS_SF_LOAD(0) SS_SF_LOAD(1) SS_SF_LOAD(2) SS_SF_LOAD(3)
+  for (;;) {
+    SS_SF_STEP(p0, z0, t0, c[0]) SS_SF_STEP(p1, z1, t1, c[1]) SS_SF_STEP(p2, z2, t2, c[2]) SS_SF_STEP(p3, z3, t3, c[3])
+    SS_SF_EDGE(0, p0, z0, t0, e0) SS_SF_EDGE(1, p1, z1, t1, e1) SS_SF_EDGE(2, p2, z2, t2, e2) SS_SF_EDGE(3, p3, z3, t3, e3)
+    continue;
+  finished:
+    SS_SF_SAVE(0) SS_SF_SAVE(1) SS_SF_SAVE(2) SS_SF_SAVE(3)
+    return;
+  }
+}
+inline void run3(Chain* c) {
+  SS_SF_LOAD(0) SS_SF_LOAD(1) SS_SF_LOAD(2)
+  for (;;) {
+    SS_SF_STEP(p0, z0, t0, c[0]) SS_SF_STEP(p1, z1, t1, c[1]) SS_SF_STEP(p2, z2, t2, c[2])
+    SS_SF_EDGE(0, p0, z0, t0, e0) SS_SF_EDGE(1, p1, z1, t1, e1) SS_SF_EDGE(2, p2, z2, t2, e2)
+    continue;
+  finished:
+    SS_SF_SAVE(0) SS_SF_SAVE(1) SS_SF_SAVE(2)
+    return;
+  }
+}
+inline void run2(Chain* c) {
+  SS_SF_LOAD(0) SS_SF_LOAD(1)
+  for (;;) {
+    SS_SF_STEP(p0, z0, t0, c[0]) SS_SF_STEP(p1, z1, t1, c[1])
+    SS_SF_EDGE(0, p0, z0, t0, e0) SS_SF_EDGE(1, p1, z1, t1, e1)
+    continue;
+  finished:
+    SS_SF_SAVE(0) SS_SF_SAVE(1)
+    return;
+  }
+}
+// All chains of one call, 4 at a time: a chain that ends is replaced by the next pending one, so the walk never
+// falls back to one chain at a time while images are left (run_old finished the last 1-3 chains of a group of four
+// one by one). Each chain's symbols are decoded exactly as before; only the interleaving changes.
+inline void run(Chain* all, int total) {
+  Chain c[4]; int n = 0, next = 0;
+  for (;;) {
+    while (n < 4 && next < total) { if (all[next].live) c[n++] = all[next]; ++next; }
+    if (n == 0) return;
+    if (n == 4) run4(c); else if (n == 3) run3(c); else if (n == 2) run2(c); else { run_one(c[0]); c[0].live = false; }
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+      if (!c[i].live) continue;
+      if ((c[i].zr >= 0 || c[i].p >= c[i].end) && !edge(c[i])) { c[i].live = false; continue; }
+      c[m++] = c[i];
+    }
+    n = m;
+  }
+}
 }  // namespace syncfast
 
 void ss_huff_cpu_sync_multi(int count, const SSHuffImage* const* info, const unsigned char* const* ent, int* const* rec, int* const* starts) {
@@ -915,6 +970,16 @@ void ss_huff_cpu_sync_multi(int count, const SSHuffImage* const* info, const uns
     if (c[n].live) ++n;
   }
   syncfast::run(c, n);
+}
+void ss_huff_cpu_sync_multi_old(int count, const SSHuffImage* const* info, const unsigned char* const* ent, int* const* rec, int* const* starts) {
+  syncfast::Chain c[SS_HUFF_SYNC_WAYS]; syncfast::Tabs T[SS_HUFF_SYNC_WAYS];
+  int n = 0;
+  for (int i = 0; i < count && i < SS_HUFF_SYNC_WAYS; ++i) {
+    syncfast::build(info[i], &T[n]);
+    syncfast::init(c[n], info[i], &T[n], ent[i], rec[i], starts[i]);
+    if (c[n].live) ++n;
+  }
+  syncfast::run_old(c, n);
 }
 void ss_huff_cpu_sync(const SSHuffImage* im, const unsigned char* d, int* rec, int* starts) {
   const SSHuffImage* ii[1] = {im}; const unsigned char* ee[1] = {d}; int* rr[1] = {rec}; int* ss[1] = {starts};
