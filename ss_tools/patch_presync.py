@@ -51,7 +51,14 @@ s = sub(s, """  auto prepare = [&]() {""", """#ifndef SS_SYNC_FROM_DEFAULT
   static const size_t sync_from = std::getenv("SS_SYNC_FROM") ? size_t(std::max(0, std::atoi(std::getenv("SS_SYNC_FROM")))) : size_t(SS_SYNC_FROM_DEFAULT);
   static const size_t sync_mod = std::getenv("SS_SYNC_MOD") ? size_t(std::max(1, std::atoi(std::getenv("SS_SYNC_MOD")))) : 1;
   static const size_t sync_phase = std::getenv("SS_SYNC_PHASE") ? size_t(std::max(0, std::atoi(std::getenv("SS_SYNC_PHASE")))) : 0;
-  auto sync_chunk = [&](size_t c) { return c >= sync_from && c % sync_mod == sync_phase % sync_mod; };
+  // SS_SYNC_FRAC=p (0 < p <= 1, overrides SS_SYNC_MOD): chunk c >= SS_SYNC_FROM is CPU-synchronised when
+  // floor((c + 1) p) > floor(c p), i.e. a share p of the chunks, spread evenly.
+  static const double sync_frac = std::getenv("SS_SYNC_FRAC") ? std::atof(std::getenv("SS_SYNC_FRAC")) : 0.0;
+  auto sync_chunk = [&](size_t c) {
+    if (c < sync_from) return false;
+    if (sync_frac > 0) return (long long)((double)(c + 1) * sync_frac) != (long long)((double)c * sync_frac);
+    return c % sync_mod == sync_phase % sync_mod;
+  };
   auto prepare = [&]() {""")
 s = sub(s, """          m.width = d.width; m.height = d.height; m.eligible = 1; m.bytes = ss_huff_entropy_bytes(&d);
         } else {""", """          m.width = d.width; m.height = d.height; m.eligible = 1; m.bytes = ss_huff_entropy_bytes(&d);

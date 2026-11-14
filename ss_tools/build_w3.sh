@@ -32,7 +32,7 @@ python3 $T/patch_presync.py
 [ "${TRACE:-0}" = 1 ] && python3 $T/patch_trace.py
 [ "${MARKS2:-0}" = 1 ] && python3 $T/patch_marks2.py
 [ "${PREPTIME:-0}" = 1 ] && python3 $T/patch_preptime.py
-[ -n "${SPLIT_G:-}" ] && python3 $T/patch_split.py
+[ -n "${SPLIT_G:-}" ] && python3 $T/patch_split.py && python3 $T/patch_wqueue.py
 [ "${MARKS3:-0}" = 1 ] && python3 $T/patch_marks3.py
 [ "${TRACE2:-0}" = 1 ] && python3 $T/patch_trace_split.py
 python3 $T/patch_firstsmall.py
