@@ -6,6 +6,8 @@
 set -e
 SPLIT_G=${SPLIT_G-8}
 ENGINE_DIR=${ENGINE_DIR:-$HOME/cands/fp16_576/split}
+# 8 host chunk buffers: the prepare threads can read and CPU-synchronise chunks well ahead of the GPU (SS_SYNC_* in run.sh)
+EXTRA_DEF="${EXTRA_DEF:-} -DSS_HUFF_HOST_BUFS=${HOST_BUFS:-8}" \
 SPLIT_G=$SPLIT_G MODEL_SIZE=576 HUFF_CHUNK=${HUFF_CHUNK:-16} OUTDIR=$HOME/cands/w_final bash $HOME/supership/ss_tools/build_w3.sh
 rm -rf $HOME/supership/cpp && mkdir -p $HOME/supership/cpp
 cp -a $HOME/cands/w_final/runtime $HOME/supership/cpp/

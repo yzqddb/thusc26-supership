@@ -49,6 +49,12 @@ export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1" ] && [ -x "$ROOT/cpp/runtime/supership_worker" ]; then
   export SS_GPU_HUFF="${SS_GPU_HUFF:-1}" SS_GPU_WARM="${SS_GPU_WARM:-1}" SS_FAST_EXIT="${SS_FAST_EXIT:-1}"
   export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD="${SS_SCORE_THRESHOLD:-0.02}" SS_DECODE_ADAPTIVE=0
+  # From chunk 8 on, every second chunk's Huffman synchronisation is done by the prepare threads on the CPU
+  # (one sequential walk over the entropy data records every segment's start state, patch_presync.py); the GPU
+  # then runs only the coefficient pass for it, so less decoding work competes with inference for the SMs.
+  # Same coefficients, byte-identical output. 4300 images: 0.935 -> 0.897 s; 200 images: 48.8 -> 48.2 ms.
+  # Every chunk (SS_SYNC_MOD=1) is slower: the CPU cannot keep up.
+  export SS_SYNC_FROM="${SS_SYNC_FROM:-8}" SS_SYNC_MOD="${SS_SYNC_MOD:-2}"
   # C++ worker: Huffman decode, preprocessing and inference run on separate streams; with a single
   # hardware queue they would execute in submission order instead of overlapping. 3 queues: the same
   # speed as 4 or 8 up to the output close (200 and 4300 images), and each queue fewer makes the
