@@ -49,7 +49,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS="${CUDA_DEVICE_MAX_CONNECTIONS:-1}"
 if [ "${SS_PYTHON_PIPELINE:-0}" != "1" ] && [ "${SUBMISSION_BASELINE:-0}" != "1" ] && [ -x "$ROOT/cpp/runtime/supership_worker" ]; then
   export SS_GPU_HUFF="${SS_GPU_HUFF:-1}" SS_GPU_WARM="${SS_GPU_WARM:-1}" SS_FAST_EXIT="${SS_FAST_EXIT:-1}"
   export SS_PER_CLASS_LIMIT=100 SS_SCORE_THRESHOLD="${SS_SCORE_THRESHOLD:-0.02}" SS_DECODE_ADAPTIVE=0
-  # From chunk 8 on, every second chunk's Huffman synchronisation is done by the prepare threads on the CPU
+  # From chunk 8 on, the Huffman synchronisation of 3 chunks in 4 is done by the prepare threads on the CPU
   # (one sequential walk over the entropy data records every segment's start state, patch_presync.py); the GPU
   # then runs only the coefficient pass for it, so less decoding work competes with inference for the SMs.
   # Same coefficients, byte-identical output. A share of 0.75 of the chunks (SS_SYNC_FRAC, spread evenly):
